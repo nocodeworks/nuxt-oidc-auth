@@ -13,3 +13,4 @@ export { tabiGuide } from './tabi-guide.js.js';
 export { tabiGuide as 'tabi-guide' } from './tabi-guide.js.js';
 export { memberView } from './member-view.js.js';
 export { memberView as 'member-view' } from './member-view.js.js';
+export { lifefinder } from './lifefinder.js.js';
