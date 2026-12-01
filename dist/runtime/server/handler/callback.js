@@ -167,7 +167,7 @@ function callbackEventHandler({ onSuccess }) {
     try {
       if (config.userInfoUrl) {
         const userInfoHeaders = {
-          Authorization: `${tokenResponse.token_type} ${tokenResponse.access_token}`
+          Authorization: `${dpopKeypair ? "DPoP" : tokenResponse.token_type} ${tokenResponse.access_token}`
         };
         if (dpopKeypair) {
           const dpopTokenKey = process.env.NUXT_OIDC_TOKEN_KEY;

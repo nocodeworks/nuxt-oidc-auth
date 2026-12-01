@@ -251,6 +251,8 @@ function callbackEventHandler({ onSuccess }: OAuthConfig<UserSession>) {
     // OIDC UserInfo endpoint. Sending Bearer scheme with a DPoP-bound token, or DPoP
     // scheme without a proof, causes compliant authorization servers (OpenIddict,
     // Auth0, Keycloak with DPoP enforcement) to reject the request as `invalid_token`.
+    // The scheme therefore follows the keypair, not `token_type`: an authorization server
+    // may report `Bearer` for a token it bound.
     //
     // Before this patch (nocodeworks.6), the userinfo fetch omitted the DPoP proof
     // and the resulting failure was swallowed by the surrounding `try/catch`, leaving
@@ -259,7 +261,7 @@ function callbackEventHandler({ onSuccess }: OAuthConfig<UserSession>) {
     try {
       if (config.userInfoUrl) {
         const userInfoHeaders: Record<string, string> = {
-          Authorization: `${tokenResponse.token_type} ${tokenResponse.access_token}`,
+          Authorization: `${dpopKeypair ? 'DPoP' : tokenResponse.token_type} ${tokenResponse.access_token}`,
         }
         if (dpopKeypair) {
           const dpopTokenKey = process.env.NUXT_OIDC_TOKEN_KEY as string
