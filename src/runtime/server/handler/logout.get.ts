@@ -48,6 +48,7 @@ export function logoutEventHandler({ onSuccess }: OAuthConfig<UserSession>) {
           logoutRedirectUri && { [config.logoutRedirectParameterName]: logoutRedirectUri }),
         ...(config.additionalLogoutParameters &&
           convertObjectToSnakeCase(additionalLogoutParameters)),
+        ...(config.rpInitiatedLogout && { client_id: config.clientId }),
       })
 
       // Clear session

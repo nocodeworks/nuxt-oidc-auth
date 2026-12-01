@@ -16,6 +16,7 @@ export const tabiGuide = defineOidcProvider<object, TabiGuideRequiredFields>({
   userInfoUrl: 'connect/userinfo',
   logoutUrl: 'connect/endsession',
   logoutRedirectParameterName: 'post_logout_redirect_uri',
+  rpInitiatedLogout: true,
   scope: ['openid', 'profile', 'offline_access', 'api1'],
   pkce: true,
   state: true,

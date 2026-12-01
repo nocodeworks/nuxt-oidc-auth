@@ -32,6 +32,7 @@ export const lifefinder = defineOidcProvider<object, LifefinderRequiredFields>({
   userInfoUrl: 'connect/userinfo',
   logoutUrl: 'connect/endsession',
   logoutRedirectParameterName: 'post_logout_redirect_uri',
+  rpInitiatedLogout: true,
   scope: ['openid', 'profile', 'email', 'offline_access', 'lifefinder-api'],
   pkce: true,
   state: true,

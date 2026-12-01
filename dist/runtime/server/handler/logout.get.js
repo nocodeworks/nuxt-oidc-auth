@@ -35,7 +35,8 @@ export function logoutEventHandler({ onSuccess }) {
       }
       const location = withQuery(config.logoutUrl, {
         ...config.logoutRedirectParameterName && logoutRedirectUri && { [config.logoutRedirectParameterName]: logoutRedirectUri },
-        ...config.additionalLogoutParameters && convertObjectToSnakeCase(additionalLogoutParameters)
+        ...config.additionalLogoutParameters && convertObjectToSnakeCase(additionalLogoutParameters),
+        ...config.rpInitiatedLogout && { client_id: config.clientId }
       });
       await clearUserSession(event);
       return sendRedirect(event, location, 302);

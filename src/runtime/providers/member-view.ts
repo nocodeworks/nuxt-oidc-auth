@@ -19,6 +19,7 @@ export const memberView = defineOidcProvider<object, MemberViewRequiredFields>({
   userInfoUrl: 'connect/userinfo',
   logoutUrl: 'connect/endsession',
   logoutRedirectParameterName: 'post_logout_redirect_uri',
+  rpInitiatedLogout: true,
   scope: ['openid', 'profile', 'email', 'offline_access', 'member-api'],
   pkce: true,
   state: true,

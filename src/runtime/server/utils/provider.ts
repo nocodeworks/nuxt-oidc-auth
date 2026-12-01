@@ -130,6 +130,12 @@ export interface OidcProviderConfig {
    */
   logoutRedirectParameterName?: string
   /**
+   * Send `client_id` with the logout request.
+   * @see https://openid.net/specs/openid-connect-rpinitiated-1_0.html#RPLogout
+   * @default false
+   */
+  rpInitiatedLogout?: boolean
+  /**
    * Additional parameters to be added to the authorization request
    * @default undefined
    */
