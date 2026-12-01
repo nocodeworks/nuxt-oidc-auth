@@ -14,6 +14,7 @@ import { createError, deleteCookie, sendRedirect, useSession } from 'h3'
 import { createHooks } from 'hookable'
 import { useStorage } from 'nitropack/runtime'
 import * as providerPresets from '../../providers'
+import { buildHtu, generateDPoPProof } from './dpop'
 import { configMerger, refreshAccessToken, useOidcLogger } from './oidc'
 import { decryptToken, encryptToken } from './security'
 import { resolveMissingPersistentSessionMode } from './session-options'
@@ -139,9 +140,28 @@ export async function refreshUserSession(event: H3Event, options: SessionBehavio
     providerPresets[provider],
   )
 
+  // DPoP (RFC 9449 §5): the refreshed tokens must stay bound to the session's keypair. Whether the
+  // session is bound depends on what is stored, not on the current `dpopEnabled` setting.
+  // A partially stored keypair fails the refresh instead of silently downgrading to Bearer.
+  const { dpopEncryptedPrivateKey, dpopPublicKeyJWK, dpopJkt } = persistentSession
+
   let tokenRefreshResponse: Awaited<ReturnType<typeof refreshAccessToken>>
   try {
-    tokenRefreshResponse = await refreshAccessToken(refreshToken, config as OidcProviderConfig)
+    let dpopProof: string | undefined
+    if (dpopEncryptedPrivateKey || dpopPublicKeyJWK || dpopJkt) {
+      if (!dpopEncryptedPrivateKey || !dpopPublicKeyJWK || !dpopJkt) {
+        throw new Error('Incomplete DPoP keypair in persistent session')
+      }
+      dpopProof = await generateDPoPProof(dpopEncryptedPrivateKey, dpopPublicKeyJWK, tokenKey, {
+        htm: 'POST',
+        htu: buildHtu(config.tokenUrl as string),
+      })
+    }
+    tokenRefreshResponse = await refreshAccessToken(
+      refreshToken,
+      config as OidcProviderConfig,
+      dpopProof,
+    )
   } catch (error) {
     logger.error(`[${provider}] Token refresh failed: ${String(error)}`)
     await clearUserSession(event)
@@ -163,6 +183,7 @@ export async function refreshUserSession(event: H3Event, options: SessionBehavio
     ...(persistentSession.singleSignOutId && {
       singleSignOutId: persistentSession.singleSignOutId,
     }),
+    ...(dpopEncryptedPrivateKey && { dpopEncryptedPrivateKey, dpopPublicKeyJWK, dpopJkt }),
   }
 
   await useStorage('oidc').setItem<PersistentSession>(

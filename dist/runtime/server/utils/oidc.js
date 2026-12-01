@@ -16,7 +16,7 @@ export const configMerger = createDefu((obj, key, value) => {
     return true;
   }
 });
-export async function refreshAccessToken(refreshToken, config) {
+export async function refreshAccessToken(refreshToken, config, dpopProof) {
   const logger = useOidcLogger();
   const customFetch = await createProviderFetch(config);
   const headers = {};
@@ -25,6 +25,9 @@ export async function refreshAccessToken(refreshToken, config) {
       dataURL: false
     });
     headers.authorization = `Basic ${encodedCredentials}`;
+  }
+  if (dpopProof) {
+    headers.DPoP = dpopProof;
   }
   const requestBody = {
     client_id: config.clientId,

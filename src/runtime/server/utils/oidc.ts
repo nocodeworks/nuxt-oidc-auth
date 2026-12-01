@@ -24,11 +24,15 @@ export const configMerger = createDefu((obj, key, value) => {
   }
 })
 
-export async function refreshAccessToken(refreshToken: string, config: OidcProviderConfig) {
+export async function refreshAccessToken(
+  refreshToken: string,
+  config: OidcProviderConfig,
+  dpopProof?: string,
+) {
   const logger = useOidcLogger()
   const customFetch = await createProviderFetch(config)
   // Construct request header object
-  const headers: HeadersInit = {}
+  const headers: Record<string, string> = {}
 
   // Validate if authentication information should be send in header or body
   if (config.authenticationScheme === 'header') {
@@ -36,6 +40,10 @@ export async function refreshAccessToken(refreshToken: string, config: OidcProvi
       dataURL: false,
     })
     headers.authorization = `Basic ${encodedCredentials}`
+  }
+
+  if (dpopProof) {
+    headers.DPoP = dpopProof
   }
 
   // Construct form data for refresh token request

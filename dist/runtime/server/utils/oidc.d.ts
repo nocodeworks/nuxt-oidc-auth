@@ -3,7 +3,7 @@ import type { H3Event } from 'h3';
 import type { OidcProviderConfig } from './provider.js';
 export declare function useOidcLogger(): import("consola").ConsolaInstance;
 export declare const configMerger: import("defu").DefuFn;
-export declare function refreshAccessToken(refreshToken: string, config: OidcProviderConfig): Promise<{
+export declare function refreshAccessToken(refreshToken: string, config: OidcProviderConfig, dpopProof?: string): Promise<{
     user: Omit<UserSession, "provider">;
     tokens: Record<"accessToken" | "idToken" | "refreshToken", string>;
     expiresIn: string;

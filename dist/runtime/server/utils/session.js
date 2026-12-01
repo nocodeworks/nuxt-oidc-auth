@@ -4,6 +4,7 @@ import { createError, deleteCookie, sendRedirect, useSession } from "h3";
 import { createHooks } from "hookable";
 import { useStorage } from "nitropack/runtime";
 import * as providerPresets from "../../providers/index.js";
+import { buildHtu, generateDPoPProof } from "./dpop.js";
 import { configMerger, refreshAccessToken, useOidcLogger } from "./oidc.js";
 import { decryptToken, encryptToken } from "./security.js";
 import { resolveMissingPersistentSessionMode } from "./session-options.js";
@@ -77,9 +78,24 @@ export async function refreshUserSession(event, options = {}) {
     useRuntimeConfig().oidc.providers[provider],
     providerPresets[provider]
   );
+  const { dpopEncryptedPrivateKey, dpopPublicKeyJWK, dpopJkt } = persistentSession;
   let tokenRefreshResponse;
   try {
-    tokenRefreshResponse = await refreshAccessToken(refreshToken, config);
+    let dpopProof;
+    if (dpopEncryptedPrivateKey || dpopPublicKeyJWK || dpopJkt) {
+      if (!dpopEncryptedPrivateKey || !dpopPublicKeyJWK || !dpopJkt) {
+        throw new Error("Incomplete DPoP keypair in persistent session");
+      }
+      dpopProof = await generateDPoPProof(dpopEncryptedPrivateKey, dpopPublicKeyJWK, tokenKey, {
+        htm: "POST",
+        htu: buildHtu(config.tokenUrl)
+      });
+    }
+    tokenRefreshResponse = await refreshAccessToken(
+      refreshToken,
+      config,
+      dpopProof
+    );
   } catch (error) {
     logger.error(`[${provider}] Token refresh failed: ${String(error)}`);
     await clearUserSession(event);
@@ -96,7 +112,8 @@ export async function refreshUserSession(event, options = {}) {
     ...tokens.idToken && { idToken: await encryptToken(tokens.idToken, tokenKey) },
     ...persistentSession.singleSignOutId && {
       singleSignOutId: persistentSession.singleSignOutId
-    }
+    },
+    ...dpopEncryptedPrivateKey && { dpopEncryptedPrivateKey, dpopPublicKeyJWK, dpopJkt }
   };
   await useStorage("oidc").setItem(
     session.id,
