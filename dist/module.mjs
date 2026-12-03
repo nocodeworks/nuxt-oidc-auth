@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { onDevToolsInitialized, extendServerRpc } from '@nuxt/devtools-kit';
 import * as providerPresets from '../dist/runtime/providers/index.js';
 import { generateProviderUrl, replaceInjectedParameters } from '../dist/runtime/server/utils/config.js';
+import { sanitizeCallbackRedirectUrl } from '../dist/runtime/server/utils/redirect.js';
 
 const DEVTOOLS_UI_ROUTE = "/__nuxt-oidc-auth";
 const DEVTOOLS_UI_LOCAL_PORT = 3300;
@@ -281,6 +282,11 @@ export {}
             _baseUrl,
             providerPresets[provider].logoutUrl
           );
+      }
+      if (providerConfig.stateErrorRedirectUrl !== void 0 && !sanitizeCallbackRedirectUrl(providerConfig.stateErrorRedirectUrl)) {
+        throw new Error(
+          `[nuxt-oidc-auth] providers.${provider}.stateErrorRedirectUrl must be a local path starting with '/'.`
+        );
       }
       replaceInjectedParameters(["clientId"], providerConfig, providerPresets[provider], provider);
       addServerHandler({

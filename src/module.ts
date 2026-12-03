@@ -22,6 +22,7 @@ import { defu } from 'defu'
 import { setupDevToolsUI } from './devtools'
 import * as providerPresets from './runtime/providers'
 import { generateProviderUrl, replaceInjectedParameters } from './runtime/server/utils/config'
+import { sanitizeCallbackRedirectUrl } from './runtime/server/utils/redirect'
 
 // oxlint-disable-next-line typescript-eslint/unbound-method -- createResolver returns a standalone resolve function
 const { resolve } = createResolver(import.meta.url)
@@ -273,6 +274,15 @@ export {}
             _baseUrl as string,
             providerPresets[provider].logoutUrl,
           )
+      }
+
+      if (
+        providerConfig.stateErrorRedirectUrl !== undefined &&
+        !sanitizeCallbackRedirectUrl(providerConfig.stateErrorRedirectUrl)
+      ) {
+        throw new Error(
+          `[nuxt-oidc-auth] providers.${provider}.stateErrorRedirectUrl must be a local path starting with '/'.`,
+        )
       }
 
       // Replace placeholder parameters from provider presets

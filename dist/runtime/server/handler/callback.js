@@ -15,7 +15,17 @@ import {
 import { createProviderFetch } from "../utils/provider.js";
 import { resolveCallbackRedirectUrl } from "../utils/redirect.js";
 import { encryptToken, parseJwtToken, validateToken } from "../utils/security.js";
-import { getUserSessionId, setUserSession, useAuthSession } from "../utils/session.js";
+import {
+  clearUserSession,
+  getUserSessionId,
+  setUserSession,
+  useAuthSession
+} from "../utils/session.js";
+import {
+  buildStateErrorRedirectUrl,
+  buildStateRetryLoginUrl,
+  isRetryState
+} from "../utils/state-retry.js";
 import { buildHtu, computeAth, generateDPoPKeypair, generateDPoPProof } from "../utils/dpop.js";
 function callbackEventHandler({ onSuccess }) {
   const logger = useOidcLogger();
@@ -62,7 +72,21 @@ function callbackEventHandler({ onSuccess }) {
       return oidcErrorHandler(event, "Callback failed");
     }
     if (config.state && state !== session.data.state) {
-      return oidcErrorHandler(event, "State mismatch");
+      const reason = session.data.state ? "State mismatch" : "Auth session missing or expired";
+      const sessionCallbackRedirectUrl2 = session.data.callbackRedirectUrl;
+      await session.clear();
+      deleteCookie(event, "oidc");
+      await clearUserSession(event, true);
+      if (!isRetryState(state)) {
+        logger.warn(`[${provider}] ${reason} - starting a new authorization request (retry 1/1)`);
+        return sendRedirect(
+          event,
+          buildStateRetryLoginUrl(provider, sessionCallbackRedirectUrl2),
+          302
+        );
+      }
+      logger.error(`[${provider}] ${reason} after retry - Code:`, 400);
+      return sendRedirect(event, buildStateErrorRedirectUrl(config.stateErrorRedirectUrl), 302);
     }
     const headers = {};
     if (config.authenticationScheme === "header") {

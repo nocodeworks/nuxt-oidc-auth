@@ -27,7 +27,17 @@ import {
 import { createProviderFetch } from '../utils/provider'
 import { resolveCallbackRedirectUrl } from '../utils/redirect'
 import { encryptToken, parseJwtToken, validateToken } from '../utils/security'
-import { getUserSessionId, setUserSession, useAuthSession } from '../utils/session'
+import {
+  clearUserSession,
+  getUserSessionId,
+  setUserSession,
+  useAuthSession,
+} from '../utils/session'
+import {
+  buildStateErrorRedirectUrl,
+  buildStateRetryLoginUrl,
+  isRetryState,
+} from '../utils/state-retry'
 import { buildHtu, computeAth, generateDPoPKeypair, generateDPoPProof, type DPoPKeypair } from '../utils/dpop'
 
 function callbackEventHandler({ onSuccess }: OAuthConfig<UserSession>) {
@@ -95,9 +105,25 @@ function callbackEventHandler({ onSuccess }: OAuthConfig<UserSession>) {
       return oidcErrorHandler(event, 'Callback failed')
     }
 
-    // Check for valid state
+    // Check for valid state (RFC 6749 §10.12). On failure the response is discarded and,
+    // once, a new authorization request is started instead of silently dropping the user
+    // on `/` (nocodeworks patch, see utils/state-retry.ts).
     if (config.state && state !== session.data.state) {
-      return oidcErrorHandler(event, 'State mismatch')
+      const reason = session.data.state ? 'State mismatch' : 'Auth session missing or expired'
+      const sessionCallbackRedirectUrl = session.data.callbackRedirectUrl
+      await session.clear()
+      deleteCookie(event, 'oidc')
+      await clearUserSession(event, true)
+      if (!isRetryState(state)) {
+        logger.warn(`[${provider}] ${reason} - starting a new authorization request (retry 1/1)`)
+        return sendRedirect(
+          event,
+          buildStateRetryLoginUrl(provider, sessionCallbackRedirectUrl),
+          302,
+        )
+      }
+      logger.error(`[${provider}] ${reason} after retry - Code:`, 400)
+      return sendRedirect(event, buildStateErrorRedirectUrl(config.stateErrorRedirectUrl), 302)
     }
 
     // Construct request header object

@@ -16,6 +16,7 @@ import {
   generateRandomUrlSafeString
 } from "../utils/security.js";
 import { useAuthSession } from "../utils/session.js";
+import { generateState, isStateRetryRequested, STATE_RETRY_QUERY_PARAM } from "../utils/state-retry.js";
 function loginEventHandler() {
   const logger = useOidcLogger();
   return eventHandler(async (event) => {
@@ -32,15 +33,15 @@ function loginEventHandler() {
       );
       return oidcErrorHandler(event, "Invalid configuration");
     }
+    const clientQueryParams = getQuery(event);
     const session = await useAuthSession(event, config.sessionConfiguration?.maxAuthSessionAge);
     await session.clear();
     await session.update({
-      state: generateRandomUrlSafeString(),
+      state: generateState(isStateRetryRequested(clientQueryParams[STATE_RETRY_QUERY_PARAM])),
       codeVerifier: generatePkceVerifier(),
       referer: getRequestHeader(event, "referer"),
       nonce: void 0
     });
-    const clientQueryParams = getQuery(event);
     const additionalClientAuthParameters = {};
     if (config.allowedClientAuthParameters?.length) {
       config.allowedClientAuthParameters.forEach((param) => {

@@ -19,6 +19,7 @@ import {
   generateRandomUrlSafeString,
 } from '../utils/security'
 import { useAuthSession } from '../utils/session'
+import { generateState, isStateRetryRequested, STATE_RETRY_QUERY_PARAM } from '../utils/state-retry'
 
 function loginEventHandler() {
   const logger = useOidcLogger()
@@ -38,18 +39,19 @@ function loginEventHandler() {
       return oidcErrorHandler(event, 'Invalid configuration')
     }
 
-    // Initialize auth session
+    // Get client side query parameters
+    const clientQueryParams = getQuery(event)
+
+    // Initialize auth session. A new authorization request always starts from a cleared
+    // session, so nothing from a previous (possibly failed) request is reused.
     const session = await useAuthSession(event, config.sessionConfiguration?.maxAuthSessionAge)
     await session.clear()
     await session.update({
-      state: generateRandomUrlSafeString(),
+      state: generateState(isStateRetryRequested(clientQueryParams[STATE_RETRY_QUERY_PARAM])),
       codeVerifier: generatePkceVerifier(),
       referer: getRequestHeader(event, 'referer'),
       nonce: undefined,
     })
-
-    // Get client side query parameters
-    const clientQueryParams = getQuery(event)
     const additionalClientAuthParameters: Record<string, string> = {}
     if (config.allowedClientAuthParameters?.length) {
       config.allowedClientAuthParameters.forEach((param) => {

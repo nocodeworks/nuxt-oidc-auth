@@ -212,6 +212,14 @@ export interface OidcProviderConfig {
    */
   callbackRedirectUrl?: string
   /**
+   * Local path to redirect to when the callback cannot verify `state` even after the one
+   * automatic retry (auth session expired / missing / overwritten by another tab).
+   * The module appends `oidcError=state_verification_failed` so the app can explain it.
+   * Must start with '/'.
+   * @default '/'
+   */
+  stateErrorRedirectUrl?: string
+  /**
    * List of allowed callback redirect urls
    * @default []
    */
