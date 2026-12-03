@@ -1,11 +1,11 @@
 {
   "name": "nuxt-oidc-auth",
-  "version": "1.0.0-beta.11",
+  "version": "0.19.0-nocodeworks.11",
   "private": false,
   "description": "OIDC authentication module for Nuxt SSR",
-  "homepage": "https://github.com/itpropro/nuxt-oidc-auth#readme",
+  "homepage": "https://github.com/nocodeworks/nuxt-oidc-auth#readme",
   "license": "MIT",
-  "repository": "itpropro/nuxt-oidc-auth",
+  "repository": "nocodeworks/nuxt-oidc-auth",
   "files": [
     "dist"
   ],
