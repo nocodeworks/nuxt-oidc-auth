@@ -6,6 +6,7 @@ import { useStorage } from "nitropack/runtime";
 import * as providerPresets from "../../providers/index.js";
 import { buildHtu, generateDPoPProof } from "./dpop.js";
 import { configMerger, refreshAccessToken, useOidcLogger } from "./oidc.js";
+import { coordinateRefresh, RefreshLockTimeoutError } from "./refresh-lock.js";
 import { decryptToken, encryptToken } from "./security.js";
 import { resolveMissingPersistentSessionMode } from "./session-options.js";
 const DEFAULT_SESSION_NAME = "nuxt-oidc-auth";
@@ -57,11 +58,67 @@ async function handleSessionError(event, message, options = {}) {
     message
   });
 }
+const PERSIST_ATTEMPTS = 3;
+const PERSIST_BACKOFF_MS = 100;
+async function storeRefreshedSession(sessionId, value, provider, logger) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await useStorage("oidc").setItem(sessionId, value);
+      if (attempt > 1) {
+        logger.info(
+          `[${provider}] Stored refreshed tokens on attempt ${attempt}/${PERSIST_ATTEMPTS}`
+        );
+      }
+      return;
+    } catch (error) {
+      if (attempt >= PERSIST_ATTEMPTS) {
+        logger.error(
+          `[${provider}] Failed to store refreshed tokens after ${attempt} attempts. The stored refresh token is already redeemed and the next refresh may be rejected as a replay: ${String(error)}`
+        );
+        throw error;
+      }
+      logger.warn(
+        `[${provider}] Failed to store refreshed tokens (attempt ${attempt}/${PERSIST_ATTEMPTS}), retrying: ${String(error)}`
+      );
+      await new Promise((resolve) => setTimeout(resolve, PERSIST_BACKOFF_MS * attempt));
+    }
+  }
+}
+async function completeRefresh(event, session, provider, user, tokens) {
+  const sessionName = sessionConfig?.name || DEFAULT_SESSION_NAME;
+  const rawSession = event.context.sessions?.[sessionName];
+  if (rawSession) {
+    rawSession.createdAt = Date.now();
+  }
+  await session.update(defu(user, session.data));
+  return {
+    ...session.data,
+    ...tokens.accessToken && (useRuntimeConfig(event).oidc.providers[provider]?.exposeAccessToken || providerPresets[provider]?.exposeAccessToken) && { accessToken: tokens.accessToken },
+    ...tokens.idToken && (useRuntimeConfig(event).oidc.providers[provider]?.exposeIdToken || providerPresets[provider]?.exposeIdToken) && { idToken: tokens.idToken }
+  };
+}
+async function adoptConcurrentRefresh(event, session, provider, persistentSession) {
+  const tokenKey = process.env.NUXT_OIDC_TOKEN_KEY;
+  const accessToken = await decryptToken(persistentSession.accessToken, tokenKey);
+  const idToken = persistentSession.idToken ? await decryptToken(persistentSession.idToken, tokenKey) : void 0;
+  return await completeRefresh(
+    event,
+    session,
+    provider,
+    {
+      canRefresh: true,
+      updatedAt: Math.trunc(new Date(persistentSession.updatedAt).getTime() / 1e3),
+      expireAt: persistentSession.exp
+    },
+    { accessToken, idToken: idToken || void 0 }
+  );
+}
 export async function refreshUserSession(event, options = {}) {
   const session = await _useSession(event);
   const provider = session.data.provider;
-  const persistentSession = await useStorage("oidc").getItem(
-    session.id
+  const sessionId = session.id;
+  let persistentSession = await useStorage("oidc").getItem(
+    sessionId
   );
   const logger = useOidcLogger();
   if (!session.data.canRefresh || !persistentSession?.refreshToken) {
@@ -72,6 +129,45 @@ export async function refreshUserSession(event, options = {}) {
       options
     );
   }
+  let coordination;
+  try {
+    coordination = await coordinateRefresh(
+      sessionId,
+      persistentSession,
+      (error) => logger.warn(`[${provider}] Failed to release the token refresh lock: ${String(error)}`)
+    );
+  } catch (error) {
+    if (!(error instanceof RefreshLockTimeoutError)) throw error;
+    logger.warn(`[${provider}] ${error.message}`);
+    if (options.errorBehavior === "redirect") {
+      return await sendRedirect(event, "/", 302);
+    }
+    throw createError({ statusCode: 503, message: `[${provider}] Token refresh in progress` });
+  }
+  if (coordination.kind === "gone") {
+    await clearUserSession(event);
+    return await handleSessionError(
+      event,
+      `[${provider}] Token refresh failed: No refresh token`,
+      options
+    );
+  }
+  if (coordination.kind === "refreshed") {
+    logger.info(`[${provider}] Token already refreshed by a concurrent request`);
+    return await adoptConcurrentRefresh(event, session, provider, coordination.persistentSession);
+  }
+  const release = coordination.kind === "locked" ? coordination.release : async () => {
+  };
+  if (coordination.kind === "locked") {
+    persistentSession = coordination.persistentSession;
+  }
+  try {
+    return await refreshWithProvider(event, session, provider, persistentSession, options, logger);
+  } finally {
+    await release();
+  }
+}
+async function refreshWithProvider(event, session, provider, persistentSession, options, logger) {
   const tokenKey = process.env.NUXT_OIDC_TOKEN_KEY;
   const refreshToken = await decryptToken(persistentSession.refreshToken, tokenKey);
   const config = configMerger(
@@ -115,22 +211,9 @@ export async function refreshUserSession(event, options = {}) {
     },
     ...dpopEncryptedPrivateKey && { dpopEncryptedPrivateKey, dpopPublicKeyJWK, dpopJkt }
   };
-  await useStorage("oidc").setItem(
-    session.id,
-    updatedPersistentSession
-  );
+  await storeRefreshedSession(session.id, updatedPersistentSession, provider, logger);
   const { accessToken: _accessToken, idToken: _idToken, ...userWithoutToken } = user;
-  const sessionName = sessionConfig?.name || DEFAULT_SESSION_NAME;
-  const rawSession = event.context.sessions?.[sessionName];
-  if (rawSession) {
-    rawSession.createdAt = Date.now();
-  }
-  await session.update(defu(userWithoutToken, session.data));
-  return {
-    ...session.data,
-    ...tokens.accessToken && (useRuntimeConfig(event).oidc.providers[provider]?.exposeAccessToken || providerPresets[provider]?.exposeAccessToken) && { accessToken: tokens.accessToken },
-    ...tokens.idToken && (useRuntimeConfig(event).oidc.providers[provider]?.exposeIdToken || providerPresets[provider]?.exposeIdToken) && { idToken: tokens.idToken }
-  };
+  return await completeRefresh(event, session, provider, userWithoutToken, tokens);
 }
 export async function requireUserSession(event, options = {}) {
   return await getUserSession(event, options);
