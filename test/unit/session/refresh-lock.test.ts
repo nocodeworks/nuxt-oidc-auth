@@ -111,6 +111,7 @@ process.env.NUXT_OIDC_TOKEN_KEY = TOKEN_KEY
 const { getUserSession, getUserSessionId, setUserSession } =
   await import('../../../src/runtime/server/utils/session')
 const { decryptToken, encryptToken } = await import('../../../src/runtime/server/utils/security')
+const { default: sessionHandler } = await import('../../../src/runtime/server/api/session.get')
 const {
   coordinateRefresh,
   REFRESH_LOCK_TTL_MS,
@@ -160,6 +161,7 @@ app.use(
     return { expireAt: session.expireAt, updatedAt: session.updatedAt }
   }),
 )
+app.use('/api/_auth/session', sessionHandler)
 const handle = toWebHandler(app)
 
 async function signIn() {
@@ -173,8 +175,24 @@ async function signIn() {
 
 const call = (cookie: string) =>
   handle(new Request('http://localhost/session', { headers: { cookie } }))
+const fetchSession = (cookie: string) =>
+  handle(new Request('http://localhost/api/_auth/session', { headers: { cookie } }))
 const clearsCookie = (res: Response) =>
   res.headers.getSetCookie().some((cookie) => /^nuxt-oidc-auth=;/.test(cookie))
+
+/** Runs `request` with fake timers, advancing them until it settles. Returns the elapsed time. */
+async function settleWithFakeTimers(request: () => Promise<Response>) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] })
+  const started = Date.now()
+  let settled = false
+  const pending = request().finally(() => (settled = true))
+  // Advance in small steps so the real async work between polls (crypto, h3) can run.
+  for (let elapsed = 0; !settled && elapsed < 20_000; elapsed += 100) {
+    await vi.advanceTimersByTimeAsync(100)
+  }
+  const res = await pending
+  return { res, elapsed: Date.now() - started }
+}
 
 const sessionId = () => [...mocks.storage.keys()][0]!
 const stored = () => mocks.storage.get(sessionId())
@@ -578,6 +596,123 @@ describe('storing the refreshed tokens', () => {
 
     expect(results.map(({ status }) => status)).toEqual([401, 401, 401])
     expect(mocks.fetch).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('GET /api/_auth/session while another request refreshes', () => {
+  it('answers with the cookie session after 3 s instead of signing out', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    redis.values.set(lockKey(), { value: 'stuck', expiresAt: Date.now() + 60_000 })
+
+    const { res, elapsed } = await settleWithFakeTimers(() => fetchSession(cookie))
+
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body).toMatchObject({ provider: 'member-view', canRefresh: true })
+    // The cookie session as it is: expireAt not updated, no tokens.
+    expect(body.expireAt).toBeLessThan(now())
+    expect(body).not.toHaveProperty('accessToken')
+    expect(body).not.toHaveProperty('idToken')
+    expect(elapsed).toBeGreaterThanOrEqual(3_000)
+    expect(elapsed).toBeLessThan(12_000)
+    expect(mocks.fetch).not.toHaveBeenCalled()
+    expect(mocks.storage.size).toBe(1)
+    expect(clearsCookie(res)).toBe(false)
+  })
+
+  it('keeps the 503 after 12 s for other callers (proxy, requireUserSession)', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    redis.values.set(lockKey(), { value: 'stuck', expiresAt: Date.now() + 60_000 })
+
+    const { res, elapsed } = await settleWithFakeTimers(() => call(cookie))
+
+    expect(res.status).toBe(503)
+    expect(elapsed).toBeGreaterThanOrEqual(12_000)
+  })
+
+  it('stops waiting after 3 s while the shared refresh goes on for the others', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    redis.values.set(lockKey(), { value: 'other', expiresAt: Date.now() + 60_000 })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] })
+
+    // A proxy request starts the shared refresh and waits for the other instance …
+    let proxySettled = false
+    const proxy = call(cookie).finally(() => (proxySettled = true))
+    await vi.advanceTimersByTimeAsync(200)
+    // … the session endpoint joins it and gives up after 3 s.
+    let fetchSettled = false
+    const sessionFetch = fetchSession(cookie).finally(() => (fetchSettled = true))
+    for (let elapsed = 0; !fetchSettled && elapsed < 6_000; elapsed += 100) {
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect((await sessionFetch).status).toBe(200)
+    expect(proxySettled).toBe(false)
+
+    // The other instance finishes: the proxy request adopts its tokens.
+    stored().refreshToken = await encryptToken('refresh-elsewhere', TOKEN_KEY)
+    stored().exp = now() + 3600
+    redis.values.delete(lockKey())
+    for (let elapsed = 0; !proxySettled && elapsed < 2_000; elapsed += 100) {
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect((await proxy).status).toBe(200)
+    expect(mocks.fetch).not.toHaveBeenCalled()
+  })
+
+  it('signs out the joined requests cleanly when the refresh fails after the endpoint answered', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    redis.values.set(lockKey(), { value: 'other', expiresAt: Date.now() + 60_000 })
+    mocks.fetch.mockRejectedValue(new Error('invalid_grant'))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] })
+
+    // The session endpoint starts the shared refresh and answers after 3 s …
+    let fetchSettled = false
+    const sessionFetch = fetchSession(cookie).finally(() => (fetchSettled = true))
+    await vi.advanceTimersByTimeAsync(200)
+    let proxySettled = false
+    const proxy = call(cookie).finally(() => (proxySettled = true))
+    for (let elapsed = 0; !fetchSettled && elapsed < 6_000; elapsed += 100) {
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect((await sessionFetch).status).toBe(200)
+
+    // … then the other instance's lock goes away unrotated and the refresh fails.
+    redis.values.delete(lockKey())
+    for (let elapsed = 0; !proxySettled && elapsed < 3_000; elapsed += 100) {
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    const res = await proxy
+    expect(res.status).toBe(401)
+    expect(clearsCookie(res)).toBe(true)
+    expect(mocks.fetch).toHaveBeenCalledTimes(1)
+    expect(mocks.storage.size).toBe(0)
+  })
+
+  it('answers with the refreshed session when the refresh finishes in time', async () => {
+    useRedis()
+    const cookie = await signIn()
+
+    const res = await fetchSession(cookie)
+
+    expect(res.status).toBe(200)
+    expect((await res.json()).expireAt).toBe(stored().exp)
+    expect(sentRefreshTokens()).toEqual(['refresh-0'])
+  })
+
+  it('still answers {} when the refresh fails', async () => {
+    useRedis()
+    const cookie = await signIn()
+    mocks.fetch.mockRejectedValue(new Error('invalid_grant'))
+
+    const res = await fetchSession(cookie)
+
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({})
+    expect(mocks.storage.size).toBe(0)
   })
 })
 

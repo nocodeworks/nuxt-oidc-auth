@@ -34,6 +34,23 @@ export type SessionErrorBehavior = 'throw' | 'redirect'
 
 export interface SessionBehaviorOptions {
   errorBehavior?: SessionErrorBehavior
+  /**
+   * How long this request waits, in milliseconds, for a refresh of the same session that another
+   * request holds the lock for. When it runs out the request fails with a `503` whose `data` is
+   * `{ refreshInProgress: true }` (see `isRefreshInProgressError`) and the session is kept. The
+   * refresh itself keeps running for the other requests.
+   * @default REFRESH_LOCK_WAIT_MS (12 s)
+   */
+  refreshWaitMs?: number
+}
+
+/** True for the `503` thrown when a request gave up waiting for a concurrent refresh. */
+export function isRefreshInProgressError(error: unknown) {
+  const { statusCode, data } = (error ?? {}) as {
+    statusCode?: number
+    data?: { refreshInProgress?: boolean }
+  }
+  return statusCode === 503 && data?.refreshInProgress === true
 }
 
 export interface SessionHooks {
@@ -234,15 +251,70 @@ type RefreshOutcome =
   | { kind: 'adopted'; persistentSession: PersistentSession }
   /** The persistent session disappeared (a concurrent refresh failed and cleared the session). */
   | { kind: 'gone' }
-  /** The refresh failed and nothing newer is stored. The leading request cleared the session. */
-  | { kind: 'failed'; clearedBy: H3Event }
+  /**
+   * The refresh failed and nothing newer is stored. The leading request cleared the session
+   * (`clearedBy`), or only the stored session when it had already answered.
+   */
+  | { kind: 'failed'; clearedBy?: H3Event }
+
+interface InFlightRefresh {
+  /** Settles when the wait for the cross-instance lock is over (taken, not needed, or timed out). */
+  coordinated: Promise<unknown>
+  outcome: Promise<RefreshOutcome>
+}
 
 /**
  * Refreshes that are running in this process, by session id. Requests of one session share the
  * running refresh, so this process sends a refresh token once even when the storage cannot lock
  * (memory and other drivers) and does not poll the redis lock for its own refresh.
+ *
+ * The shared refresh always waits for the lock with the default timing. A request with a shorter
+ * `refreshWaitMs` stops waiting on its own while the refresh goes on for the others.
  */
-const inFlightRefreshes = new Map<string, Promise<RefreshOutcome>>()
+const inFlightRefreshes = new Map<string, InFlightRefresh>()
+
+/**
+ * Waits for the shared refresh. With `waitMs`, gives up (RefreshLockTimeoutError) if the refresh
+ * is still waiting for the lock of another instance after that time. Once the lock is settled the
+ * request waits for the outcome (the token request itself is bounded by its own timeout).
+ */
+async function awaitRefresh(refresh: InFlightRefresh, waitMs: number | undefined) {
+  if (waitMs !== undefined) {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timedOut = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), waitMs)
+    })
+    try {
+      const first = await Promise.race([refresh.coordinated.then(() => 'coordinated'), timedOut])
+      if (first === 'timeout') throw new RefreshLockTimeoutError(waitMs)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  return await refresh.outcome
+}
+
+/**
+ * Ends the session after a failed refresh, from inside the shared refresh while the lock is held.
+ * The leading request may have stopped waiting and answered already (session endpoint): then only
+ * the stored session is removed, and every request still waiting clears its own cookie.
+ */
+async function endRefreshedSession(
+  event: H3Event,
+  sessionId: string,
+  logger: ReturnType<typeof useOidcLogger>,
+): Promise<RefreshOutcome> {
+  if (!event.handled) {
+    await clearUserSessionOrCookie(event, logger)
+    return { kind: 'failed', clearedBy: event }
+  }
+  try {
+    await useStorage('oidc').removeItem(sessionId)
+  } catch (error) {
+    logger.error(`Failed to remove the stored session: ${String(error)}`)
+  }
+  return { kind: 'failed' }
+}
 
 /**
  * Clears the session. When the storage is unavailable and clearing fails, deletes the session
@@ -278,17 +350,26 @@ export async function refreshUserSession(event: H3Event, options: SessionBehavio
 
   let outcome: RefreshOutcome
   try {
-    const running = inFlightRefreshes.get(sessionId)
-    if (running) {
+    let refresh = inFlightRefreshes.get(sessionId)
+    if (refresh) {
       logger.info(`[${provider}] Joining the token refresh running in this process`)
-      outcome = await running
     } else {
-      const refresh = runRefresh(event, sessionId, provider, persistentSession, logger).finally(
-        () => inFlightRefreshes.delete(sessionId),
-      )
-      inFlightRefreshes.set(sessionId, refresh)
-      outcome = await refresh
+      let coordinated!: () => void
+      const started: InFlightRefresh = {
+        coordinated: new Promise<void>((resolve) => (coordinated = resolve)),
+        outcome: runRefresh(event, sessionId, provider, persistentSession, logger, () =>
+          coordinated(),
+        ).finally(() => {
+          coordinated()
+          inFlightRefreshes.delete(sessionId)
+        }),
+      }
+      // A request that stops waiting early does not leave the shared refresh unobserved.
+      started.outcome.catch(() => {})
+      inFlightRefreshes.set(sessionId, started)
+      refresh = started
     }
+    outcome = await awaitRefresh(refresh, options.refreshWaitMs)
   } catch (error) {
     if (!(error instanceof RefreshLockTimeoutError)) throw error
     // The concurrent refresh may still succeed; keep the session and let the client retry.
@@ -296,7 +377,11 @@ export async function refreshUserSession(event: H3Event, options: SessionBehavio
     if (options.errorBehavior === 'redirect') {
       return (await sendRedirect(event, '/', 302)) as never
     }
-    throw createError({ statusCode: 503, message: `[${provider}] Token refresh in progress` })
+    throw createError({
+      statusCode: 503,
+      message: `[${provider}] Token refresh in progress`,
+      data: { refreshInProgress: true },
+    })
   }
 
   switch (outcome.kind) {
@@ -329,12 +414,14 @@ async function runRefresh(
   provider: ProviderKeys,
   seen: PersistentSession,
   logger: ReturnType<typeof useOidcLogger>,
+  onCoordinated: () => void,
 ): Promise<RefreshOutcome> {
   // Single-flight per session across instances (see ./refresh-lock): send each refresh token at
   // most once.
   const coordination: RefreshCoordination = await coordinateRefresh(sessionId, seen, (error) =>
     logger.warn(`[${provider}] Failed to release the token refresh lock: ${String(error)}`),
   )
+  onCoordinated()
 
   if (coordination.kind === 'gone') return { kind: 'gone' }
   if (coordination.kind === 'refreshed') {
@@ -408,8 +495,7 @@ async function refreshWithProvider(
       logger.warn(`[${provider}] Using the tokens another request stored after the failed refresh`)
       return { kind: 'adopted', persistentSession: latest }
     }
-    await clearUserSessionOrCookie(event, logger)
-    return { kind: 'failed', clearedBy: event }
+    return await endRefreshedSession(event, sessionId, logger)
   }
 
   const { user, tokens, expiresIn, parsedAccessToken } = tokenRefreshResponse
@@ -435,8 +521,7 @@ async function refreshWithProvider(
   } catch {
     // The stored refresh token is redeemed and the new one is lost: end the session (while the
     // lock is held) instead of leaving a session that would replay the redeemed token later.
-    await clearUserSessionOrCookie(event, logger)
-    return { kind: 'failed', clearedBy: event }
+    return await endRefreshedSession(event, sessionId, logger)
   }
   const { accessToken: _accessToken, idToken: _idToken, ...userWithoutToken } = user
 
@@ -538,6 +623,19 @@ export async function getUserSession(event: H3Event, options: SessionBehaviorOpt
       userSession.idToken = (await decryptToken(persistentSession.idToken, tokenKey)) || undefined
   }
   return userSession
+}
+
+/**
+ * The user session as stored in the cookie: no storage read, no refresh and no tokens. `expireAt`
+ * is the value of the last refresh this browser saw and may be in the past.
+ */
+export async function getCookieUserSession(event: H3Event) {
+  const {
+    accessToken: _accessToken,
+    idToken: _idToken,
+    ...userSession
+  } = (await _useSession(event)).data
+  return userSession as UserSession
 }
 
 export async function getUserSessionId(event: H3Event) {

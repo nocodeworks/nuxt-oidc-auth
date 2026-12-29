@@ -23,6 +23,11 @@ export declare const REFRESH_LOCK_WAIT_MS = 12000;
  * send the same refresh token.
  */
 export declare const REFRESH_REQUEST_TIMEOUT_MS = 8000;
+/**
+ * How long `GET /api/_auth/session` waits for a concurrent refresh. Shorter than the others: when it
+ * runs out, the endpoint answers with the cookie session instead of an error (see session.get).
+ */
+export declare const SESSION_FETCH_REFRESH_WAIT_MS = 3000;
 /** Interval between attempts while waiting. */
 export declare const REFRESH_LOCK_POLL_MS = 100;
 /** The subset of the ioredis client (`Redis` or `Cluster`) used for the lock. */

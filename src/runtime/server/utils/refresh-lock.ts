@@ -26,6 +26,11 @@ export const REFRESH_LOCK_WAIT_MS = 12_000
  * send the same refresh token.
  */
 export const REFRESH_REQUEST_TIMEOUT_MS = 8_000
+/**
+ * How long `GET /api/_auth/session` waits for a concurrent refresh. Shorter than the others: when it
+ * runs out, the endpoint answers with the cookie session instead of an error (see session.get).
+ */
+export const SESSION_FETCH_REFRESH_WAIT_MS = 3_000
 /** Interval between attempts while waiting. */
 export const REFRESH_LOCK_POLL_MS = 100
 

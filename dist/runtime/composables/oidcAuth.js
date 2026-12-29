@@ -19,11 +19,14 @@ export function useOidcAuth() {
   );
   const serverEvent = import.meta.server ? useRequestEvent() : null;
   async function fetch() {
-    sessionState.value = await useRequestFetch()("/api/_auth/session", {
-      headers: {
-        Accept: "text/json"
-      }
-    }).catch(() => void 0);
+    try {
+      sessionState.value = await useRequestFetch()("/api/_auth/session", {
+        headers: {
+          Accept: "text/json"
+        }
+      });
+    } catch {
+    }
   }
   async function refresh() {
     const currentProvider2 = sessionState.value?.provider || void 0;

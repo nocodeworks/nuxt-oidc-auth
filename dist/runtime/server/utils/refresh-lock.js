@@ -2,6 +2,7 @@ import { useStorage } from "nitropack/runtime";
 export const REFRESH_LOCK_TTL_MS = 1e4;
 export const REFRESH_LOCK_WAIT_MS = 12e3;
 export const REFRESH_REQUEST_TIMEOUT_MS = 8e3;
+export const SESSION_FETCH_REFRESH_WAIT_MS = 3e3;
 export const REFRESH_LOCK_POLL_MS = 100;
 const STORAGE_BASE = "oidc";
 const LOCK_KEY_SEGMENT = "refresh-lock";

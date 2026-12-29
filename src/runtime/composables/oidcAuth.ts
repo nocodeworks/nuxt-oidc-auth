@@ -23,11 +23,16 @@ export function useOidcAuth() {
   const serverEvent = import.meta.server ? useRequestEvent() : null
 
   async function fetch() {
-    sessionState.value = (await useRequestFetch()('/api/_auth/session', {
-      headers: {
-        Accept: 'text/json',
-      },
-    }).catch(() => undefined)) as UserSession
+    try {
+      sessionState.value = (await useRequestFetch()('/api/_auth/session', {
+        headers: {
+          Accept: 'text/json',
+        },
+      })) as UserSession
+    } catch {
+      // The request failed (network, 5xx): that says nothing about the session. Keep the previous
+      // value instead of reporting a signed-out user, which would start a new sign-in.
+    }
   }
 
   /**
