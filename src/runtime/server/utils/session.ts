@@ -21,6 +21,7 @@ import {
   coordinateRefresh,
   REFRESH_REQUEST_TIMEOUT_MS,
   RefreshLockTimeoutError,
+  sameRefreshToken,
 } from './refresh-lock'
 import { decryptToken, encryptToken } from './security'
 import { resolveMissingPersistentSessionMode } from './session-options'
@@ -381,6 +382,18 @@ async function refreshWithProvider(
     )
   } catch (error) {
     logger.error(`[${provider}] Token refresh failed: ${String(error)}`)
+    // A failed refresh does not mean the session is lost: another request (e.g. in an instance
+    // that took the lock over) may have stored newer tokens meanwhile. Use them instead of
+    // signing the user out. A timed out request (`TokenRequestTimeoutError`) takes the same path:
+    // if nothing newer is stored, the stored refresh token may already be redeemed, so the session
+    // ends instead of sending that token again after the reuse leeway.
+    const latest = (await useStorage('oidc')
+      .getItem<PersistentSession>(sessionId)
+      .catch(() => null)) as PersistentSession | null
+    if (latest?.refreshToken && !sameRefreshToken(persistentSession, latest)) {
+      logger.warn(`[${provider}] Using the tokens another request stored after the failed refresh`)
+      return { kind: 'adopted', persistentSession: latest }
+    }
     await clearUserSession(event)
     return { kind: 'failed', clearedBy: event }
   }

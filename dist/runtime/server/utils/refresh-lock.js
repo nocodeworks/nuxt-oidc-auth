@@ -27,7 +27,7 @@ export function resolveRedisLock(sessionId) {
   const key = [base, LOCK_KEY_SEGMENT, sessionId].filter(Boolean).join(":");
   return { key, client };
 }
-function sameRefreshToken(a, b) {
+export function sameRefreshToken(a, b) {
   return a.refreshToken?.encryptedToken === b.refreshToken?.encryptedToken && a.refreshToken?.iv === b.refreshToken?.iv;
 }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

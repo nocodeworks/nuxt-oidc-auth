@@ -9,7 +9,8 @@ import { configMerger, refreshAccessToken, useOidcLogger } from "./oidc.js";
 import {
   coordinateRefresh,
   REFRESH_REQUEST_TIMEOUT_MS,
-  RefreshLockTimeoutError
+  RefreshLockTimeoutError,
+  sameRefreshToken
 } from "./refresh-lock.js";
 import { decryptToken, encryptToken } from "./security.js";
 import { resolveMissingPersistentSessionMode } from "./session-options.js";
@@ -220,6 +221,11 @@ async function refreshWithProvider(event, sessionId, provider, persistentSession
     );
   } catch (error) {
     logger.error(`[${provider}] Token refresh failed: ${String(error)}`);
+    const latest = await useStorage("oidc").getItem(sessionId).catch(() => null);
+    if (latest?.refreshToken && !sameRefreshToken(persistentSession, latest)) {
+      logger.warn(`[${provider}] Using the tokens another request stored after the failed refresh`);
+      return { kind: "adopted", persistentSession: latest };
+    }
     await clearUserSession(event);
     return { kind: "failed", clearedBy: event };
   }

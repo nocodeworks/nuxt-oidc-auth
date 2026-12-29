@@ -67,6 +67,7 @@ interface RedisLock {
  * not use the unstorage `redis` driver.
  */
 export declare function resolveRedisLock(sessionId: string): RedisLock | undefined;
+export declare function sameRefreshToken(a: PersistentSession, b: PersistentSession): boolean;
 /**
  * Makes sure only one request per session sends the refresh token.
  *

@@ -105,7 +105,7 @@ export function resolveRedisLock(sessionId: string): RedisLock | undefined {
   return { key, client }
 }
 
-function sameRefreshToken(a: PersistentSession, b: PersistentSession) {
+export function sameRefreshToken(a: PersistentSession, b: PersistentSession) {
   // Every write encrypts with a fresh IV, so a rewritten session never has the same ciphertext.
   return (
     a.refreshToken?.encryptedToken === b.refreshToken?.encryptedToken &&

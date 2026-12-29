@@ -398,6 +398,61 @@ describe('refresh within one process', () => {
   })
 })
 
+describe('a failed refresh while another request stored newer tokens', () => {
+  /** Token endpoint that fails after another instance stored rotated tokens. */
+  function failAfterOtherInstanceRefreshed(error: Error) {
+    mocks.fetch.mockImplementation(async () => {
+      stored().refreshToken = await encryptToken('refresh-elsewhere', TOKEN_KEY)
+      stored().accessToken = await encryptToken('access-elsewhere', TOKEN_KEY)
+      stored().exp = now() + 3600
+      throw error
+    })
+  }
+
+  it('keeps the session and adopts the stored tokens', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    failAfterOtherInstanceRefreshed(new Error('invalid_grant'))
+
+    const res = await call(cookie)
+
+    expect(res.status).toBe(200)
+    expect((await res.json()).expireAt).toBe(stored().exp)
+    expect(mocks.storage.size).toBe(1)
+    expect(await storedRefreshToken()).toBe('refresh-elsewhere')
+    expect(redis.values.has(lockKey())).toBe(false)
+    expect(mocks.logger.warn).toHaveBeenCalledWith(
+      '[member-view] Using the tokens another request stored after the failed refresh',
+    )
+    // The next request uses the adopted tokens without a refresh.
+    expect((await call(cookie)).status).toBe(200)
+    expect(mocks.fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps every request of the process signed in', async () => {
+    useRedis()
+    const cookie = await signIn()
+    failAfterOtherInstanceRefreshed(new Error('invalid_grant'))
+
+    const results = await Promise.all([1, 2, 3].map(() => call(cookie)))
+
+    expect(results.map(({ status }) => status)).toEqual([200, 200, 200])
+    expect(mocks.fetch).toHaveBeenCalledTimes(1)
+    expect(mocks.storage.size).toBe(1)
+  })
+
+  it('still signs out when nothing newer is stored', async () => {
+    useRedis()
+    const cookie = await signIn()
+    mocks.fetch.mockRejectedValue(new Error('invalid_grant'))
+
+    const res = await call(cookie)
+
+    expect(res.status).toBe(401)
+    expect(mocks.storage.size).toBe(0)
+  })
+})
+
 describe('the token request timeout', () => {
   /** What ofetch throws when the request signal times out. */
   const timeoutError = () =>
@@ -419,6 +474,22 @@ describe('the token request timeout', () => {
     const { signal } = mocks.fetch.mock.calls[0]![1]
     expect(signal).toBeInstanceOf(AbortSignal)
     expect(signal.aborted).toBe(false)
+  })
+
+  it('adopts the tokens another request stored after the timeout', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    mocks.fetch.mockImplementation(async () => {
+      stored().refreshToken = await encryptToken('refresh-elsewhere', TOKEN_KEY)
+      stored().exp = now() + 3600
+      throw timeoutError()
+    })
+
+    const res = await call(cookie)
+
+    expect(res.status).toBe(200)
+    expect(mocks.storage.size).toBe(1)
+    expect(redis.values.has(lockKey())).toBe(false)
   })
 
   it('signs out and releases the lock when nothing newer is stored', async () => {
