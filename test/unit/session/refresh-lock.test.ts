@@ -1,0 +1,416 @@
+/**
+ * Refresh single-flight tests
+ *
+ * Runs the real session utils on h3 with an in-memory storage, a stubbed token endpoint and a
+ * fake unstorage `redis` driver (SET NX PX + compare-and-delete EVAL), and checks that concurrent
+ * requests of one session send the refresh token only once.
+ */
+
+import { createApp, eventHandler, toWebHandler } from 'h3'
+import type * as OidcUtils from '../../../src/runtime/server/utils/oidc'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const TOKEN_KEY = btoa('0123456789abcdef0123456789abcdef')
+const TOKEN_URL = 'https://op.example.com/connect/token'
+const REDIS_BASE = 'app:oidc'
+
+class FakeRedis {
+  values = new Map<string, { value: string; expiresAt: number }>()
+  failEval = false
+
+  private live(key: string) {
+    const entry = this.values.get(key)
+    if (entry && entry.expiresAt <= Date.now()) this.values.delete(key)
+    return this.values.get(key)
+  }
+
+  async set(key: string, value: string, px: string, ms: number, nx: string) {
+    expect([px, nx]).toEqual(['PX', 'NX'])
+    if (this.live(key)) return null
+    this.values.set(key, { value, expiresAt: Date.now() + ms })
+    return 'OK'
+  }
+
+  async eval(script: string, numberOfKeys: number, key: string, token: string) {
+    if (this.failEval) throw new Error('connection reset')
+    expect(numberOfKeys).toBe(1)
+    expect(script).toContain('redis.call("get", KEYS[1]) == ARGV[1]')
+    if (this.live(key)?.value !== token) return 0
+    this.values.delete(key)
+    return 1
+  }
+}
+
+const mocks = vi.hoisted(() => ({
+  storage: new Map<string, any>(),
+  fetch: vi.fn<(url: string, options: any) => Promise<any>>(),
+  setItemFailures: 0,
+  driver: undefined as Record<string, unknown> | undefined,
+  logger: {
+    info: vi.fn<(message: string) => void>(),
+    warn: vi.fn<(message: string) => void>(),
+    error: vi.fn<(message: string) => void>(),
+    debug: vi.fn<(message: string) => void>(),
+  },
+}))
+
+vi.mock('#imports', () => ({
+  useRuntimeConfig: () => ({
+    oidc: {
+      session: { expirationCheck: true, automaticRefresh: true },
+      providers: {
+        'member-view': {
+          clientId: 'client',
+          baseUrl: 'https://op.example.com',
+          tokenUrl: TOKEN_URL,
+        },
+      },
+    },
+  }),
+}))
+vi.mock('nitropack/runtime', () => ({
+  useStorage: (base?: string) => {
+    if (base === undefined) {
+      return { getMount: (key: string) => ({ base: `${key}:`, driver: mocks.driver }) }
+    }
+    expect(base).toBe('oidc')
+    return {
+      // Like a real redis driver, every read deserializes a fresh copy.
+      getItem: async (key: string) =>
+        mocks.storage.has(key) ? JSON.parse(JSON.stringify(mocks.storage.get(key))) : null,
+      setItem: async (key: string, value: unknown) => {
+        if (mocks.setItemFailures > 0) {
+          mocks.setItemFailures--
+          throw new Error('redis unavailable')
+        }
+        mocks.storage.set(key, JSON.parse(JSON.stringify(value)))
+      },
+      removeItem: async (key: string) => void mocks.storage.delete(key),
+    }
+  },
+}))
+vi.mock('ofetch', () => ({ ofetch: mocks.fetch }))
+vi.mock('../../../src/runtime/server/utils/oidc', async (importOriginal) => ({
+  ...(await importOriginal<typeof OidcUtils>()),
+  useOidcLogger: () => mocks.logger,
+}))
+
+process.env.NUXT_OIDC_SESSION_SECRET = 'session-secret-session-secret-session-secret'
+process.env.NUXT_OIDC_TOKEN_KEY = TOKEN_KEY
+
+const { getUserSession, getUserSessionId, setUserSession } =
+  await import('../../../src/runtime/server/utils/session')
+const { decryptToken, encryptToken } = await import('../../../src/runtime/server/utils/security')
+const { coordinateRefresh, RefreshLockTimeoutError } =
+  await import('../../../src/runtime/server/utils/refresh-lock')
+
+const now = () => Math.trunc(Date.now() / 1000)
+
+function jwt(payload: Record<string, unknown>) {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url')
+  return `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode(payload)}.c2ln`
+}
+
+let issued = 0
+function tokenResponse() {
+  issued++
+  return {
+    access_token: jwt({ exp: now() + 3600, iat: now(), jti: String(issued) }),
+    refresh_token: `refresh-${issued}`,
+    expires_in: '3600',
+    token_type: 'Bearer',
+  }
+}
+
+const app = createApp()
+app.use(
+  '/signin',
+  eventHandler(async (event) => {
+    const exp = now() - 60
+    await setUserSession(event, { provider: 'member-view', canRefresh: true, expireAt: exp } as any)
+    mocks.storage.set(await getUserSessionId(event), {
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      exp,
+      iat: exp - 3600,
+      accessToken: await encryptToken('access-0', TOKEN_KEY),
+      refreshToken: await encryptToken('refresh-0', TOKEN_KEY),
+    })
+    return 'ok'
+  }),
+)
+app.use(
+  '/session',
+  eventHandler(async (event) => {
+    const session = await getUserSession(event)
+    return { expireAt: session.expireAt, updatedAt: session.updatedAt }
+  }),
+)
+const handle = toWebHandler(app)
+
+async function signIn() {
+  const res = await handle(new Request('http://localhost/signin'))
+  return res.headers
+    .getSetCookie()
+    .filter((cookie) => cookie.startsWith('nuxt-oidc-auth='))
+    .at(-1)!
+    .split(';')[0]!
+}
+
+const call = (cookie: string) =>
+  handle(new Request('http://localhost/session', { headers: { cookie } }))
+
+const sessionId = () => [...mocks.storage.keys()][0]!
+const stored = () => mocks.storage.get(sessionId())
+const storedRefreshToken = async () => await decryptToken(stored().refreshToken, TOKEN_KEY)
+const sentRefreshTokens = () =>
+  mocks.fetch.mock.calls.map(([, options]) =>
+    new URLSearchParams(options.body).get('refresh_token'),
+  )
+const lockKey = () => `${REDIS_BASE}:refresh-lock:${sessionId()}`
+
+function useRedis() {
+  const redis = new FakeRedis()
+  mocks.driver = { name: 'redis', options: { base: `${REDIS_BASE}:` }, getInstance: () => redis }
+  return redis
+}
+
+/** Token endpoint that answers only when the returned function is called. */
+function gatedTokenEndpoint() {
+  let open!: () => void
+  const gate = new Promise<void>((resolve) => (open = resolve))
+  mocks.fetch.mockImplementation(async () => {
+    await gate
+    return tokenResponse()
+  })
+  return open
+}
+
+const tick = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+beforeEach(() => {
+  mocks.storage.clear()
+  mocks.fetch.mockReset()
+  mocks.fetch.mockImplementation(async () => tokenResponse())
+  mocks.setItemFailures = 0
+  mocks.driver = undefined
+  for (const fn of Object.values(mocks.logger)) fn.mockReset()
+  issued = 0
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+describe('refresh single-flight with the redis driver', () => {
+  it('sends the refresh token once for concurrent requests and both adopt the new tokens', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    const open = gatedTokenEndpoint()
+
+    const first = call(cookie)
+    const second = call(cookie)
+    await tick(250)
+    open()
+    const [a, b] = await Promise.all([first, second])
+
+    expect([a.status, b.status]).toEqual([200, 200])
+    expect(sentRefreshTokens()).toEqual(['refresh-0'])
+    expect(await storedRefreshToken()).toBe('refresh-1')
+    // Both responses carry the refreshed expiry in the session cookie.
+    const bodies = await Promise.all([a.json(), b.json()])
+    expect(bodies[0].expireAt).toBe(stored().exp)
+    expect(bodies[1].expireAt).toBe(stored().exp)
+    expect(b.headers.getSetCookie().some((c) => c.startsWith('nuxt-oidc-auth='))).toBe(true)
+    // The lock is released once the tokens are stored.
+    expect(redis.values.has(lockKey())).toBe(false)
+    expect(mocks.logger.info).toHaveBeenCalledWith(
+      '[member-view] Token already refreshed by a concurrent request',
+    )
+  })
+
+  it('sends the rotated refresh token on the next refresh, not the redeemed one', async () => {
+    useRedis()
+    const cookie = await signIn()
+    expect((await call(cookie)).status).toBe(200)
+    stored().exp = now() - 1
+
+    expect((await call(cookie)).status).toBe(200)
+    expect(sentRefreshTokens()).toEqual(['refresh-0', 'refresh-1'])
+  })
+
+  it('does not contact the provider when another instance already rotated the token', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    // Another instance holds the lock …
+    redis.values.set(lockKey(), { value: 'other', expiresAt: Date.now() + 10_000 })
+    const pending = call(cookie)
+    await tick(150)
+    // … and stores the rotated tokens.
+    stored().refreshToken = await encryptToken('refresh-elsewhere', TOKEN_KEY)
+    stored().exp = now() + 3600
+
+    expect((await pending).status).toBe(200)
+    expect(mocks.fetch).not.toHaveBeenCalled()
+    // The lock of the other instance is left alone.
+    expect(redis.values.get(lockKey())?.value).toBe('other')
+  })
+
+  it('signs out every waiting request when the refresh fails (unchanged failure behavior)', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    let reject!: (error: Error) => void
+    mocks.fetch.mockImplementation(() => new Promise((_, r) => (reject = r)))
+
+    const first = call(cookie)
+    const second = call(cookie)
+    await tick(250)
+    reject(new Error('invalid_grant'))
+    const [a, b] = await Promise.all([first, second])
+
+    expect([a.status, b.status]).toEqual([401, 401])
+    expect(mocks.fetch).toHaveBeenCalledTimes(1)
+    expect(mocks.storage.size).toBe(0)
+    expect(redis.values.has(lockKey())).toBe(false)
+  })
+
+  it('takes over when the lock expires without the token being rotated', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    // A holder that died before writing: the lock disappears with its TTL.
+    redis.values.set(lockKey(), { value: 'dead', expiresAt: Date.now() + 200 })
+
+    expect((await call(cookie)).status).toBe(200)
+    expect(sentRefreshTokens()).toEqual(['refresh-0'])
+  })
+
+  it('answers 503 and keeps the session when the concurrent refresh does not finish in time', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] })
+    const redis = useRedis()
+    const cookie = await signIn()
+    redis.values.set(lockKey(), { value: 'stuck', expiresAt: Date.now() + 60_000 })
+
+    let settled = false
+    const pending = call(cookie).finally(() => (settled = true))
+    // Advance in small steps so the real async work between polls (crypto, h3) can run.
+    for (let elapsed = 0; !settled && elapsed < 20_000; elapsed += 100) {
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    const res = await pending
+
+    expect(res.status).toBe(503)
+    expect(mocks.fetch).not.toHaveBeenCalled()
+    expect(mocks.storage.size).toBe(1)
+  })
+
+  it('logs and ignores a failed lock release (the TTL removes the lock)', async () => {
+    const redis = useRedis()
+    redis.failEval = true
+    const cookie = await signIn()
+
+    expect((await call(cookie)).status).toBe(200)
+    expect(mocks.logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('Failed to release the token refresh lock'),
+    )
+  })
+})
+
+describe('refresh without the redis driver', () => {
+  it.each([
+    ['no mount driver', undefined],
+    ['memory driver', { name: 'memory' }],
+    ['redis-named driver without getInstance', { name: 'redis' }],
+  ])('refreshes without a lock (%s), as before', async (_, driver) => {
+    mocks.driver = driver
+    const cookie = await signIn()
+    const open = gatedTokenEndpoint()
+
+    const first = call(cookie)
+    const second = call(cookie)
+    await tick(50)
+    open()
+    const [a, b] = await Promise.all([first, second])
+
+    expect([a.status, b.status]).toEqual([200, 200])
+    expect(sentRefreshTokens()).toEqual(['refresh-0', 'refresh-0'])
+  })
+})
+
+describe('storing the refreshed tokens', () => {
+  it('retries a failed write and logs it', async () => {
+    useRedis()
+    const cookie = await signIn()
+    mocks.setItemFailures = 2
+
+    expect((await call(cookie)).status).toBe(200)
+    expect(await storedRefreshToken()).toBe('refresh-1')
+    expect(mocks.logger.warn).toHaveBeenCalledTimes(2)
+    expect(mocks.logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('Failed to store refreshed tokens (attempt 1/3), retrying'),
+    )
+    expect(mocks.logger.info).toHaveBeenCalledWith(
+      '[member-view] Stored refreshed tokens on attempt 3/3',
+    )
+  })
+
+  it('logs an error and fails the request after the last attempt', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    mocks.setItemFailures = 3
+
+    const res = await call(cookie)
+    expect(res.status).toBe(500)
+    expect(mocks.fetch).toHaveBeenCalledTimes(1)
+    expect(mocks.logger.error).toHaveBeenCalledWith(
+      expect.stringContaining('Failed to store refreshed tokens after 3 attempts'),
+    )
+    // The lock is released so the next request does not wait for the TTL.
+    expect(redis.values.has(lockKey())).toBe(false)
+  })
+})
+
+describe('coordinateRefresh', () => {
+  const timing = { ttlMs: 1_000, waitMs: 120, pollMs: 20 }
+  const seen = async () => ({
+    exp: 0,
+    iat: 0,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    accessToken: await encryptToken('a', TOKEN_KEY),
+    refreshToken: await encryptToken('r', TOKEN_KEY),
+  })
+
+  it('returns unlocked when the oidc mount is not redis', async () => {
+    mocks.driver = { name: 'memory' }
+    expect(await coordinateRefresh('sid', await seen(), vi.fn(), timing)).toEqual({
+      kind: 'unlocked',
+    })
+  })
+
+  it('throws RefreshLockTimeoutError after the wait time', async () => {
+    const redis = useRedis()
+    const session = await seen()
+    mocks.storage.set('sid', session)
+    redis.values.set(`${REDIS_BASE}:refresh-lock:sid`, {
+      value: 'x',
+      expiresAt: Date.now() + 5_000,
+    })
+
+    await expect(coordinateRefresh('sid', session, vi.fn(), timing)).rejects.toBeInstanceOf(
+      RefreshLockTimeoutError,
+    )
+  })
+
+  it('keeps the lock key without a prefix when the driver has no base', async () => {
+    const redis = new FakeRedis()
+    mocks.driver = { name: 'redis', options: {}, getInstance: () => redis }
+    const session = await seen()
+    mocks.storage.set('sid', session)
+
+    const result = await coordinateRefresh('sid', session, vi.fn(), timing)
+    expect(result.kind).toBe('locked')
+    expect(redis.values.has('refresh-lock:sid')).toBe(true)
+    if (result.kind === 'locked') await result.release()
+    expect(redis.values.size).toBe(0)
+  })
+})

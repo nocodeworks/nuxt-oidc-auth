@@ -16,6 +16,8 @@ import { useStorage } from 'nitropack/runtime'
 import * as providerPresets from '../../providers'
 import { buildHtu, generateDPoPProof } from './dpop'
 import { configMerger, refreshAccessToken, useOidcLogger } from './oidc'
+import type { RefreshCoordination } from './refresh-lock'
+import { coordinateRefresh, RefreshLockTimeoutError } from './refresh-lock'
 import { decryptToken, encryptToken } from './security'
 import { resolveMissingPersistentSessionMode } from './session-options'
 
@@ -114,11 +116,114 @@ async function handleSessionError(
   })
 }
 
+const PERSIST_ATTEMPTS = 3
+const PERSIST_BACKOFF_MS = 100
+
+/**
+ * Stores the refreshed tokens, retrying transient storage failures.
+ *
+ * The refresh token sent to the provider is redeemed at this point. If the write is lost, the
+ * stored (redeemed) token is sent again on the next refresh, which rotating providers treat as a
+ * replay once their reuse leeway has passed, revoking the whole authorization.
+ */
+async function storeRefreshedSession(
+  sessionId: string,
+  value: PersistentSession,
+  provider: ProviderKeys,
+  logger: ReturnType<typeof useOidcLogger>,
+) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await useStorage('oidc').setItem<PersistentSession>(sessionId, value)
+      if (attempt > 1) {
+        logger.info(
+          `[${provider}] Stored refreshed tokens on attempt ${attempt}/${PERSIST_ATTEMPTS}`,
+        )
+      }
+      return
+    } catch (error) {
+      if (attempt >= PERSIST_ATTEMPTS) {
+        logger.error(
+          `[${provider}] Failed to store refreshed tokens after ${attempt} attempts. The stored refresh token is already redeemed and the next refresh may be rejected as a replay: ${String(error)}`,
+        )
+        throw error
+      }
+      logger.warn(
+        `[${provider}] Failed to store refreshed tokens (attempt ${attempt}/${PERSIST_ATTEMPTS}), retrying: ${String(error)}`,
+      )
+      await new Promise((resolve) => setTimeout(resolve, PERSIST_BACKOFF_MS * attempt))
+    }
+  }
+}
+
+/**
+ * Writes the refreshed user fields to the session cookie and returns the session, exposing tokens
+ * only when configured.
+ */
+async function completeRefresh(
+  event: H3Event,
+  session: Awaited<ReturnType<typeof _useSession>>,
+  provider: ProviderKeys,
+  user: Partial<UserSession>,
+  tokens: { accessToken?: string; idToken?: string },
+) {
+  // Slide the cookie expiry forward by resetting h3's internal createdAt.
+  // Without this, h3 computes Expires from the original login timestamp,
+  // causing the session cookie to expire even after successful token refresh.
+  const sessionName = sessionConfig?.name || DEFAULT_SESSION_NAME
+  const rawSession = event.context.sessions?.[sessionName]
+  if (rawSession) {
+    rawSession.createdAt = Date.now()
+  }
+
+  await session.update(defu(user as UserSession, session.data))
+
+  return {
+    ...session.data,
+    ...(tokens.accessToken &&
+      (useRuntimeConfig(event).oidc.providers[provider]?.exposeAccessToken ||
+        providerPresets[provider]?.exposeAccessToken) && { accessToken: tokens.accessToken }),
+    ...(tokens.idToken &&
+      (useRuntimeConfig(event).oidc.providers[provider]?.exposeIdToken ||
+        providerPresets[provider]?.exposeIdToken) && { idToken: tokens.idToken }),
+  }
+}
+
+/**
+ * Adopts tokens another request has just refreshed for the same session, without contacting the
+ * provider. Only the fields derived from the stored session are updated; optional claims keep the
+ * values of the previous refresh.
+ */
+async function adoptConcurrentRefresh(
+  event: H3Event,
+  session: Awaited<ReturnType<typeof _useSession>>,
+  provider: ProviderKeys,
+  persistentSession: PersistentSession,
+) {
+  const tokenKey = process.env.NUXT_OIDC_TOKEN_KEY as string
+  const accessToken = await decryptToken(persistentSession.accessToken, tokenKey)
+  const idToken = persistentSession.idToken
+    ? await decryptToken(persistentSession.idToken, tokenKey)
+    : undefined
+  return await completeRefresh(
+    event,
+    session,
+    provider,
+    {
+      canRefresh: true,
+      updatedAt: Math.trunc(new Date(persistentSession.updatedAt).getTime() / 1000),
+      expireAt: persistentSession.exp,
+    },
+    { accessToken, idToken: idToken || undefined },
+  )
+}
+
 export async function refreshUserSession(event: H3Event, options: SessionBehaviorOptions = {}) {
   const session = await _useSession(event)
   const provider = session.data.provider as ProviderKeys
-  const persistentSession = (await useStorage('oidc').getItem<PersistentSession>(
-    session.id as string,
+  const sessionId = session.id as string
+  let persistentSession = (await useStorage('oidc').getItem<PersistentSession>(
+    sessionId,
   )) as PersistentSession | null
   const logger = useOidcLogger()
 
@@ -131,9 +236,61 @@ export async function refreshUserSession(event: H3Event, options: SessionBehavio
     )
   }
 
+  // Single-flight per session (see ./refresh-lock): send each refresh token at most once.
+  let coordination: RefreshCoordination
+  try {
+    coordination = await coordinateRefresh(sessionId, persistentSession, (error) =>
+      logger.warn(`[${provider}] Failed to release the token refresh lock: ${String(error)}`),
+    )
+  } catch (error) {
+    if (!(error instanceof RefreshLockTimeoutError)) throw error
+    // The concurrent refresh may still succeed; keep the session and let the client retry.
+    logger.warn(`[${provider}] ${error.message}`)
+    if (options.errorBehavior === 'redirect') {
+      return (await sendRedirect(event, '/', 302)) as never
+    }
+    throw createError({ statusCode: 503, message: `[${provider}] Token refresh in progress` })
+  }
+
+  if (coordination.kind === 'gone') {
+    // A concurrent refresh failed and cleared the session: same outcome as failing here.
+    await clearUserSession(event)
+    return await handleSessionError(
+      event,
+      `[${provider}] Token refresh failed: No refresh token`,
+      options,
+    )
+  }
+  if (coordination.kind === 'refreshed') {
+    logger.info(`[${provider}] Token already refreshed by a concurrent request`)
+    return await adoptConcurrentRefresh(event, session, provider, coordination.persistentSession)
+  }
+
+  const release = coordination.kind === 'locked' ? coordination.release : async () => {}
+  if (coordination.kind === 'locked') {
+    persistentSession = coordination.persistentSession
+  }
+
+  try {
+    return await refreshWithProvider(event, session, provider, persistentSession, options, logger)
+  } finally {
+    // Release only after the refreshed tokens are stored (or the session is cleared), so that
+    // waiting requests read the outcome instead of the redeemed refresh token.
+    await release()
+  }
+}
+
+async function refreshWithProvider(
+  event: H3Event,
+  session: Awaited<ReturnType<typeof _useSession>>,
+  provider: ProviderKeys,
+  persistentSession: PersistentSession,
+  options: SessionBehaviorOptions,
+  logger: ReturnType<typeof useOidcLogger>,
+) {
   // Refresh the access token
   const tokenKey = process.env.NUXT_OIDC_TOKEN_KEY as string
-  const refreshToken = await decryptToken(persistentSession.refreshToken, tokenKey)
+  const refreshToken = await decryptToken(persistentSession.refreshToken!, tokenKey)
 
   const config = configMerger(
     useRuntimeConfig().oidc.providers[provider] as OidcProviderConfig,
@@ -186,32 +343,10 @@ export async function refreshUserSession(event: H3Event, options: SessionBehavio
     ...(dpopEncryptedPrivateKey && { dpopEncryptedPrivateKey, dpopPublicKeyJWK, dpopJkt }),
   }
 
-  await useStorage('oidc').setItem<PersistentSession>(
-    session.id as string,
-    updatedPersistentSession,
-  )
+  await storeRefreshedSession(session.id as string, updatedPersistentSession, provider, logger)
   const { accessToken: _accessToken, idToken: _idToken, ...userWithoutToken } = user
 
-  // Slide the cookie expiry forward by resetting h3's internal createdAt.
-  // Without this, h3 computes Expires from the original login timestamp,
-  // causing the session cookie to expire even after successful token refresh.
-  const sessionName = sessionConfig?.name || DEFAULT_SESSION_NAME
-  const rawSession = event.context.sessions?.[sessionName]
-  if (rawSession) {
-    rawSession.createdAt = Date.now()
-  }
-
-  await session.update(defu(userWithoutToken as UserSession, session.data))
-
-  return {
-    ...session.data,
-    ...(tokens.accessToken &&
-      (useRuntimeConfig(event).oidc.providers[provider]?.exposeAccessToken ||
-        providerPresets[provider]?.exposeAccessToken) && { accessToken: tokens.accessToken }),
-    ...(tokens.idToken &&
-      (useRuntimeConfig(event).oidc.providers[provider]?.exposeIdToken ||
-        providerPresets[provider]?.exposeIdToken) && { idToken: tokens.idToken }),
-  }
+  return await completeRefresh(event, session, provider, userWithoutToken, tokens)
 }
 
 // Deprecated, please use getUserSession
