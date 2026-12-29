@@ -24,8 +24,11 @@ class FakeRedis {
     return this.values.get(key)
   }
 
+  sets = 0
+
   async set(key: string, value: string, px: string, ms: number, nx: string) {
     expect([px, nx]).toEqual(['PX', 'NX'])
+    this.sets++
     if (this.live(key)) return null
     this.values.set(key, { value, expiresAt: Date.now() + ms })
     return 'OK'
@@ -224,9 +227,11 @@ describe('refresh single-flight with the redis driver', () => {
     expect(b.headers.getSetCookie().some((c) => c.startsWith('nuxt-oidc-auth='))).toBe(true)
     // The lock is released once the tokens are stored.
     expect(redis.values.has(lockKey())).toBe(false)
+    // The second request of this process joins the running refresh instead of polling the lock.
     expect(mocks.logger.info).toHaveBeenCalledWith(
-      '[member-view] Token already refreshed by a concurrent request',
+      '[member-view] Joining the token refresh running in this process',
     )
+    expect(redis.sets).toBe(1)
   })
 
   it('sends the rotated refresh token on the next refresh, not the redeemed one', async () => {
@@ -272,6 +277,21 @@ describe('refresh single-flight with the redis driver', () => {
     expect(mocks.fetch).toHaveBeenCalledTimes(1)
     expect(mocks.storage.size).toBe(0)
     expect(redis.values.has(lockKey())).toBe(false)
+  })
+
+  it('signs out a request waiting in another instance when the holder failed and cleared the session', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    // Another instance holds the lock …
+    redis.values.set(lockKey(), { value: 'other', expiresAt: Date.now() + 10_000 })
+    const pending = call(cookie)
+    await tick(150)
+    // … its refresh fails, so it clears the session before releasing the lock.
+    mocks.storage.delete(sessionId())
+    redis.values.delete(lockKey())
+
+    expect((await pending).status).toBe(401)
+    expect(mocks.fetch).not.toHaveBeenCalled()
   })
 
   it('takes over when the lock expires without the token being rotated', async () => {
@@ -320,7 +340,7 @@ describe('refresh without the redis driver', () => {
     ['no mount driver', undefined],
     ['memory driver', { name: 'memory' }],
     ['redis-named driver without getInstance', { name: 'redis' }],
-  ])('refreshes without a lock (%s), as before', async (_, driver) => {
+  ])('refreshes once per process without a lock (%s)', async (_, driver) => {
     mocks.driver = driver
     const cookie = await signIn()
     const open = gatedTokenEndpoint()
@@ -332,7 +352,45 @@ describe('refresh without the redis driver', () => {
     const [a, b] = await Promise.all([first, second])
 
     expect([a.status, b.status]).toEqual([200, 200])
-    expect(sentRefreshTokens()).toEqual(['refresh-0', 'refresh-0'])
+    // No storage lock, but the requests of this process share one refresh.
+    expect(sentRefreshTokens()).toEqual(['refresh-0'])
+    expect(await storedRefreshToken()).toBe('refresh-1')
+  })
+})
+
+describe('refresh within one process', () => {
+  it.each([
+    ['redis driver', 'redis'],
+    ['memory driver', 'memory'],
+  ])('sends one refresh for five parallel requests (%s)', async (_, name) => {
+    const redis = name === 'redis' ? useRedis() : undefined
+    if (!redis) mocks.driver = { name }
+    const cookie = await signIn()
+    const open = gatedTokenEndpoint()
+
+    const pending = [1, 2, 3, 4, 5].map(() => call(cookie))
+    await tick(50)
+    open()
+    const results = await Promise.all(pending)
+
+    expect(results.map(({ status }) => status)).toEqual([200, 200, 200, 200, 200])
+    expect(sentRefreshTokens()).toEqual(['refresh-0'])
+    const bodies = await Promise.all(results.map((res) => res.json()))
+    expect(new Set(bodies.map((body) => body.expireAt))).toEqual(new Set([stored().exp]))
+    if (redis) {
+      // Only the leading request takes the lock; the others wait in memory, not on redis.
+      expect(redis.sets).toBe(1)
+      expect(redis.values.has(lockKey())).toBe(false)
+    }
+  })
+
+  it('starts a new refresh after the shared one finished', async () => {
+    const cookie = await signIn()
+    expect((await call(cookie)).status).toBe(200)
+    stored().exp = now() - 1
+
+    expect((await call(cookie)).status).toBe(200)
+    expect(sentRefreshTokens()).toEqual(['refresh-0', 'refresh-1'])
   })
 })
 

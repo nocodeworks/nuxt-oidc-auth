@@ -22,7 +22,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock('#imports', () => ({ useRuntimeConfig: () => mocks.config }))
 vi.mock('nitropack/runtime', () => ({
   useStorage: () => ({
-    getItem: async (key: string) => mocks.storage.get(key) ?? null,
+    // A new JSON copy on every read, as the redis driver returns.
+    getItem: async (key: string) =>
+      mocks.storage.has(key) ? JSON.parse(JSON.stringify(mocks.storage.get(key))) : null,
     setItem: async (key: string, value: unknown) =>
       void mocks.storage.set(key, JSON.parse(JSON.stringify(value))),
     removeItem: async (key: string) => void mocks.storage.delete(key),
@@ -205,17 +207,19 @@ describe('dpop refresh', () => {
     let release = () => {}
     const barrier = new Promise<void>((resolve) => (release = resolve))
     mocks.fetch.mockImplementation(async () => {
-      if (mocks.fetch.mock.calls.length === 3) release()
       await barrier
       return issueTokens()
     })
 
-    const results = await Promise.all([1, 2, 3].map(() => call('/session', cookie)))
+    const pending = [1, 2, 3].map(() => call('/session', cookie))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    release()
+    const results = await Promise.all(pending)
 
     expect(results.map(({ status }) => status)).toEqual([200, 200, 200])
-    const proofs = await Promise.all([0, 1, 2].map((index) => verifyProof(sentProof(index))))
-    expect(new Set(proofs.map(({ jkt }) => jkt))).toEqual(new Set([keys.dpopJkt]))
-    expect(new Set(proofs.map(({ payload }) => payload.jti)).size).toBe(3)
+    // The concurrent requests share one refresh, so one proof is sent.
+    expect(mocks.fetch).toHaveBeenCalledTimes(1)
+    expect((await verifyProof(sentProof())).jkt).toBe(keys.dpopJkt)
     expect(stored()).toMatchObject(keys)
   })
 

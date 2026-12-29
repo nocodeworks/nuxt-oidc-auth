@@ -10,7 +10,8 @@ import type { PersistentSession } from '../../types.js';
  * not enough: the lock lives next to the persistent session, in the storage driver.
  *
  * Only the unstorage `redis` driver offers an atomic "set if absent" (`SET NX PX`). With any other
- * driver (memory, fs, …) no lock is taken and refresh behaves exactly as before.
+ * driver (memory, fs, …) no lock is taken; requests of one process still share a single refresh
+ * (`inFlightRefreshes` in ./session).
  */
 /** How long a lock is held at most. Covers the token request plus the storage write retries. */
 export declare const REFRESH_LOCK_TTL_MS = 10000;

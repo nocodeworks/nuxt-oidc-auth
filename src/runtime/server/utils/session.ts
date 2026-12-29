@@ -218,11 +218,32 @@ async function adoptConcurrentRefresh(
   )
 }
 
+type RefreshOutcome =
+  /** This process refreshed with the provider and stored the new tokens. */
+  | {
+      kind: 'refreshed'
+      user: Partial<UserSession>
+      tokens: { accessToken?: string; idToken?: string }
+    }
+  /** Another request (in this or another instance) stored newer tokens. Use them. */
+  | { kind: 'adopted'; persistentSession: PersistentSession }
+  /** The persistent session disappeared (a concurrent refresh failed and cleared the session). */
+  | { kind: 'gone' }
+  /** The refresh failed and nothing newer is stored. The leading request cleared the session. */
+  | { kind: 'failed'; clearedBy: H3Event }
+
+/**
+ * Refreshes that are running in this process, by session id. Requests of one session share the
+ * running refresh, so this process sends a refresh token once even when the storage cannot lock
+ * (memory and other drivers) and does not poll the redis lock for its own refresh.
+ */
+const inFlightRefreshes = new Map<string, Promise<RefreshOutcome>>()
+
 export async function refreshUserSession(event: H3Event, options: SessionBehaviorOptions = {}) {
   const session = await _useSession(event)
   const provider = session.data.provider as ProviderKeys
   const sessionId = session.id as string
-  let persistentSession = (await useStorage('oidc').getItem<PersistentSession>(
+  const persistentSession = (await useStorage('oidc').getItem<PersistentSession>(
     sessionId,
   )) as PersistentSession | null
   const logger = useOidcLogger()
@@ -236,12 +257,19 @@ export async function refreshUserSession(event: H3Event, options: SessionBehavio
     )
   }
 
-  // Single-flight per session (see ./refresh-lock): send each refresh token at most once.
-  let coordination: RefreshCoordination
+  let outcome: RefreshOutcome
   try {
-    coordination = await coordinateRefresh(sessionId, persistentSession, (error) =>
-      logger.warn(`[${provider}] Failed to release the token refresh lock: ${String(error)}`),
-    )
+    const running = inFlightRefreshes.get(sessionId)
+    if (running) {
+      logger.info(`[${provider}] Joining the token refresh running in this process`)
+      outcome = await running
+    } else {
+      const refresh = runRefresh(event, sessionId, provider, persistentSession, logger).finally(
+        () => inFlightRefreshes.delete(sessionId),
+      )
+      inFlightRefreshes.set(sessionId, refresh)
+      outcome = await refresh
+    }
   } catch (error) {
     if (!(error instanceof RefreshLockTimeoutError)) throw error
     // The concurrent refresh may still succeed; keep the session and let the client retry.
@@ -252,27 +280,53 @@ export async function refreshUserSession(event: H3Event, options: SessionBehavio
     throw createError({ statusCode: 503, message: `[${provider}] Token refresh in progress` })
   }
 
-  if (coordination.kind === 'gone') {
-    // A concurrent refresh failed and cleared the session: same outcome as failing here.
-    await clearUserSession(event)
-    return await handleSessionError(
-      event,
-      `[${provider}] Token refresh failed: No refresh token`,
-      options,
-    )
+  switch (outcome.kind) {
+    case 'gone':
+      // A concurrent refresh failed and cleared the session: same outcome as failing here.
+      await clearUserSession(event)
+      return await handleSessionError(
+        event,
+        `[${provider}] Token refresh failed: No refresh token`,
+        options,
+      )
+    case 'failed':
+      if (outcome.clearedBy !== event) await clearUserSession(event)
+      return await handleSessionError(event, `[${provider}] Token refresh failed`, options)
+    case 'adopted':
+      logger.info(`[${provider}] Token already refreshed by a concurrent request`)
+      return await adoptConcurrentRefresh(event, session, provider, outcome.persistentSession)
+    case 'refreshed':
+      return await completeRefresh(event, session, provider, outcome.user, outcome.tokens)
   }
+}
+
+/**
+ * The refresh shared by the requests of one session in this process. `event` is the request that
+ * started it; a failed refresh clears the session through it while the lock is still held.
+ */
+async function runRefresh(
+  event: H3Event,
+  sessionId: string,
+  provider: ProviderKeys,
+  seen: PersistentSession,
+  logger: ReturnType<typeof useOidcLogger>,
+): Promise<RefreshOutcome> {
+  // Single-flight per session across instances (see ./refresh-lock): send each refresh token at
+  // most once.
+  const coordination: RefreshCoordination = await coordinateRefresh(sessionId, seen, (error) =>
+    logger.warn(`[${provider}] Failed to release the token refresh lock: ${String(error)}`),
+  )
+
+  if (coordination.kind === 'gone') return { kind: 'gone' }
   if (coordination.kind === 'refreshed') {
-    logger.info(`[${provider}] Token already refreshed by a concurrent request`)
-    return await adoptConcurrentRefresh(event, session, provider, coordination.persistentSession)
+    return { kind: 'adopted', persistentSession: coordination.persistentSession }
   }
 
   const release = coordination.kind === 'locked' ? coordination.release : async () => {}
-  if (coordination.kind === 'locked') {
-    persistentSession = coordination.persistentSession
-  }
+  const persistentSession = coordination.kind === 'locked' ? coordination.persistentSession : seen
 
   try {
-    return await refreshWithProvider(event, session, provider, persistentSession, options, logger)
+    return await refreshWithProvider(event, sessionId, provider, persistentSession, logger)
   } finally {
     // Release only after the refreshed tokens are stored (or the session is cleared), so that
     // waiting requests read the outcome instead of the redeemed refresh token.
@@ -282,12 +336,11 @@ export async function refreshUserSession(event: H3Event, options: SessionBehavio
 
 async function refreshWithProvider(
   event: H3Event,
-  session: Awaited<ReturnType<typeof _useSession>>,
+  sessionId: string,
   provider: ProviderKeys,
   persistentSession: PersistentSession,
-  options: SessionBehaviorOptions,
   logger: ReturnType<typeof useOidcLogger>,
-) {
+): Promise<RefreshOutcome> {
   // Refresh the access token
   const tokenKey = process.env.NUXT_OIDC_TOKEN_KEY as string
   const refreshToken = await decryptToken(persistentSession.refreshToken!, tokenKey)
@@ -322,7 +375,7 @@ async function refreshWithProvider(
   } catch (error) {
     logger.error(`[${provider}] Token refresh failed: ${String(error)}`)
     await clearUserSession(event)
-    return await handleSessionError(event, `[${provider}] Token refresh failed`, options)
+    return { kind: 'failed', clearedBy: event }
   }
 
   const { user, tokens, expiresIn, parsedAccessToken } = tokenRefreshResponse
@@ -343,10 +396,10 @@ async function refreshWithProvider(
     ...(dpopEncryptedPrivateKey && { dpopEncryptedPrivateKey, dpopPublicKeyJWK, dpopJkt }),
   }
 
-  await storeRefreshedSession(session.id as string, updatedPersistentSession, provider, logger)
+  await storeRefreshedSession(sessionId, updatedPersistentSession, provider, logger)
   const { accessToken: _accessToken, idToken: _idToken, ...userWithoutToken } = user
 
-  return await completeRefresh(event, session, provider, userWithoutToken, tokens)
+  return { kind: 'refreshed', user: userWithoutToken, tokens }
 }
 
 // Deprecated, please use getUserSession

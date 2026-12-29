@@ -113,11 +113,12 @@ async function adoptConcurrentRefresh(event, session, provider, persistentSessio
     { accessToken, idToken: idToken || void 0 }
   );
 }
+const inFlightRefreshes = /* @__PURE__ */ new Map();
 export async function refreshUserSession(event, options = {}) {
   const session = await _useSession(event);
   const provider = session.data.provider;
   const sessionId = session.id;
-  let persistentSession = await useStorage("oidc").getItem(
+  const persistentSession = await useStorage("oidc").getItem(
     sessionId
   );
   const logger = useOidcLogger();
@@ -129,13 +130,19 @@ export async function refreshUserSession(event, options = {}) {
       options
     );
   }
-  let coordination;
+  let outcome;
   try {
-    coordination = await coordinateRefresh(
-      sessionId,
-      persistentSession,
-      (error) => logger.warn(`[${provider}] Failed to release the token refresh lock: ${String(error)}`)
-    );
+    const running = inFlightRefreshes.get(sessionId);
+    if (running) {
+      logger.info(`[${provider}] Joining the token refresh running in this process`);
+      outcome = await running;
+    } else {
+      const refresh = runRefresh(event, sessionId, provider, persistentSession, logger).finally(
+        () => inFlightRefreshes.delete(sessionId)
+      );
+      inFlightRefreshes.set(sessionId, refresh);
+      outcome = await refresh;
+    }
   } catch (error) {
     if (!(error instanceof RefreshLockTimeoutError)) throw error;
     logger.warn(`[${provider}] ${error.message}`);
@@ -144,30 +151,44 @@ export async function refreshUserSession(event, options = {}) {
     }
     throw createError({ statusCode: 503, message: `[${provider}] Token refresh in progress` });
   }
-  if (coordination.kind === "gone") {
-    await clearUserSession(event);
-    return await handleSessionError(
-      event,
-      `[${provider}] Token refresh failed: No refresh token`,
-      options
-    );
+  switch (outcome.kind) {
+    case "gone":
+      await clearUserSession(event);
+      return await handleSessionError(
+        event,
+        `[${provider}] Token refresh failed: No refresh token`,
+        options
+      );
+    case "failed":
+      if (outcome.clearedBy !== event) await clearUserSession(event);
+      return await handleSessionError(event, `[${provider}] Token refresh failed`, options);
+    case "adopted":
+      logger.info(`[${provider}] Token already refreshed by a concurrent request`);
+      return await adoptConcurrentRefresh(event, session, provider, outcome.persistentSession);
+    case "refreshed":
+      return await completeRefresh(event, session, provider, outcome.user, outcome.tokens);
   }
+}
+async function runRefresh(event, sessionId, provider, seen, logger) {
+  const coordination = await coordinateRefresh(
+    sessionId,
+    seen,
+    (error) => logger.warn(`[${provider}] Failed to release the token refresh lock: ${String(error)}`)
+  );
+  if (coordination.kind === "gone") return { kind: "gone" };
   if (coordination.kind === "refreshed") {
-    logger.info(`[${provider}] Token already refreshed by a concurrent request`);
-    return await adoptConcurrentRefresh(event, session, provider, coordination.persistentSession);
+    return { kind: "adopted", persistentSession: coordination.persistentSession };
   }
   const release = coordination.kind === "locked" ? coordination.release : async () => {
   };
-  if (coordination.kind === "locked") {
-    persistentSession = coordination.persistentSession;
-  }
+  const persistentSession = coordination.kind === "locked" ? coordination.persistentSession : seen;
   try {
-    return await refreshWithProvider(event, session, provider, persistentSession, options, logger);
+    return await refreshWithProvider(event, sessionId, provider, persistentSession, logger);
   } finally {
     await release();
   }
 }
-async function refreshWithProvider(event, session, provider, persistentSession, options, logger) {
+async function refreshWithProvider(event, sessionId, provider, persistentSession, logger) {
   const tokenKey = process.env.NUXT_OIDC_TOKEN_KEY;
   const refreshToken = await decryptToken(persistentSession.refreshToken, tokenKey);
   const config = configMerger(
@@ -195,7 +216,7 @@ async function refreshWithProvider(event, session, provider, persistentSession, 
   } catch (error) {
     logger.error(`[${provider}] Token refresh failed: ${String(error)}`);
     await clearUserSession(event);
-    return await handleSessionError(event, `[${provider}] Token refresh failed`, options);
+    return { kind: "failed", clearedBy: event };
   }
   const { user, tokens, expiresIn, parsedAccessToken } = tokenRefreshResponse;
   const updatedPersistentSession = {
@@ -211,9 +232,9 @@ async function refreshWithProvider(event, session, provider, persistentSession, 
     },
     ...dpopEncryptedPrivateKey && { dpopEncryptedPrivateKey, dpopPublicKeyJWK, dpopJkt }
   };
-  await storeRefreshedSession(session.id, updatedPersistentSession, provider, logger);
+  await storeRefreshedSession(sessionId, updatedPersistentSession, provider, logger);
   const { accessToken: _accessToken, idToken: _idToken, ...userWithoutToken } = user;
-  return await completeRefresh(event, session, provider, userWithoutToken, tokens);
+  return { kind: "refreshed", user: userWithoutToken, tokens };
 }
 export async function requireUserSession(event, options = {}) {
   return await getUserSession(event, options);
