@@ -244,6 +244,20 @@ type RefreshOutcome =
  */
 const inFlightRefreshes = new Map<string, Promise<RefreshOutcome>>()
 
+/**
+ * Clears the session. When the storage is unavailable and clearing fails, deletes the session
+ * cookie anyway, so this browser does not keep a session whose stored refresh token is redeemed.
+ */
+async function clearUserSessionOrCookie(event: H3Event, logger: ReturnType<typeof useOidcLogger>) {
+  try {
+    await clearUserSession(event)
+  } catch (error) {
+    logger.error(`Failed to clear the session, deleting the session cookie only: ${String(error)}`)
+    await (await _useSession(event)).clear()
+    deleteCookie(event, sessionConfig?.name || DEFAULT_SESSION_NAME)
+  }
+}
+
 export async function refreshUserSession(event: H3Event, options: SessionBehaviorOptions = {}) {
   const session = await _useSession(event)
   const provider = session.data.provider as ProviderKeys
@@ -288,14 +302,14 @@ export async function refreshUserSession(event: H3Event, options: SessionBehavio
   switch (outcome.kind) {
     case 'gone':
       // A concurrent refresh failed and cleared the session: same outcome as failing here.
-      await clearUserSession(event)
+      await clearUserSessionOrCookie(event, logger)
       return await handleSessionError(
         event,
         `[${provider}] Token refresh failed: No refresh token`,
         options,
       )
     case 'failed':
-      if (outcome.clearedBy !== event) await clearUserSession(event)
+      if (outcome.clearedBy !== event) await clearUserSessionOrCookie(event, logger)
       return await handleSessionError(event, `[${provider}] Token refresh failed`, options)
     case 'adopted':
       logger.info(`[${provider}] Token already refreshed by a concurrent request`)
@@ -394,7 +408,7 @@ async function refreshWithProvider(
       logger.warn(`[${provider}] Using the tokens another request stored after the failed refresh`)
       return { kind: 'adopted', persistentSession: latest }
     }
-    await clearUserSession(event)
+    await clearUserSessionOrCookie(event, logger)
     return { kind: 'failed', clearedBy: event }
   }
 
@@ -416,7 +430,14 @@ async function refreshWithProvider(
     ...(dpopEncryptedPrivateKey && { dpopEncryptedPrivateKey, dpopPublicKeyJWK, dpopJkt }),
   }
 
-  await storeRefreshedSession(sessionId, updatedPersistentSession, provider, logger)
+  try {
+    await storeRefreshedSession(sessionId, updatedPersistentSession, provider, logger)
+  } catch {
+    // The stored refresh token is redeemed and the new one is lost: end the session (while the
+    // lock is held) instead of leaving a session that would replay the redeemed token later.
+    await clearUserSessionOrCookie(event, logger)
+    return { kind: 'failed', clearedBy: event }
+  }
   const { accessToken: _accessToken, idToken: _idToken, ...userWithoutToken } = user
 
   return { kind: 'refreshed', user: userWithoutToken, tokens }

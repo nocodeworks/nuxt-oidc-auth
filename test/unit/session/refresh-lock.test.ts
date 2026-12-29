@@ -48,6 +48,7 @@ const mocks = vi.hoisted(() => ({
   storage: new Map<string, any>(),
   fetch: vi.fn<(url: string, options: any) => Promise<any>>(),
   setItemFailures: 0,
+  removeItemFailures: 0,
   driver: undefined as Record<string, unknown> | undefined,
   logger: {
     info: vi.fn<(message: string) => void>(),
@@ -88,7 +89,13 @@ vi.mock('nitropack/runtime', () => ({
         }
         mocks.storage.set(key, JSON.parse(JSON.stringify(value)))
       },
-      removeItem: async (key: string) => void mocks.storage.delete(key),
+      removeItem: async (key: string) => {
+        if (mocks.removeItemFailures > 0) {
+          mocks.removeItemFailures--
+          throw new Error('redis unavailable')
+        }
+        mocks.storage.delete(key)
+      },
     }
   },
 }))
@@ -166,6 +173,8 @@ async function signIn() {
 
 const call = (cookie: string) =>
   handle(new Request('http://localhost/session', { headers: { cookie } }))
+const clearsCookie = (res: Response) =>
+  res.headers.getSetCookie().some((cookie) => /^nuxt-oidc-auth=;/.test(cookie))
 
 const sessionId = () => [...mocks.storage.keys()][0]!
 const stored = () => mocks.storage.get(sessionId())
@@ -200,6 +209,7 @@ beforeEach(() => {
   mocks.fetch.mockReset()
   mocks.fetch.mockImplementation(async () => tokenResponse())
   mocks.setItemFailures = 0
+  mocks.removeItemFailures = 0
   mocks.driver = undefined
   for (const fn of Object.values(mocks.logger)) fn.mockReset()
   issued = 0
@@ -526,19 +536,48 @@ describe('storing the refreshed tokens', () => {
     )
   })
 
-  it('logs an error and fails the request after the last attempt', async () => {
+  it('signs out when the refreshed tokens cannot be stored', async () => {
     const redis = useRedis()
     const cookie = await signIn()
     mocks.setItemFailures = 3
 
     const res = await call(cookie)
-    expect(res.status).toBe(500)
+    expect(res.status).toBe(401)
+    expect(clearsCookie(res)).toBe(true)
     expect(mocks.fetch).toHaveBeenCalledTimes(1)
     expect(mocks.logger.error).toHaveBeenCalledWith(
       expect.stringContaining('Failed to store refreshed tokens after 3 attempts'),
     )
+    // The redeemed refresh token is not left behind for a later refresh.
+    expect(mocks.storage.size).toBe(0)
     // The lock is released so the next request does not wait for the TTL.
     expect(redis.values.has(lockKey())).toBe(false)
+  })
+
+  it('still deletes the cookie when the storage cannot clear the session either', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    mocks.setItemFailures = 3
+    mocks.removeItemFailures = 1
+
+    const res = await call(cookie)
+    expect(res.status).toBe(401)
+    expect(clearsCookie(res)).toBe(true)
+    expect(mocks.logger.error).toHaveBeenCalledWith(
+      expect.stringContaining('Failed to clear the session, deleting the session cookie only'),
+    )
+    expect(redis.values.has(lockKey())).toBe(false)
+  })
+
+  it('signs out every request of the process when the tokens cannot be stored', async () => {
+    useRedis()
+    const cookie = await signIn()
+    mocks.setItemFailures = 3
+
+    const results = await Promise.all([1, 2, 3].map(() => call(cookie)))
+
+    expect(results.map(({ status }) => status)).toEqual([401, 401, 401])
+    expect(mocks.fetch).toHaveBeenCalledTimes(1)
   })
 })
 

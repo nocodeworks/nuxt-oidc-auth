@@ -119,6 +119,15 @@ async function adoptConcurrentRefresh(event, session, provider, persistentSessio
   );
 }
 const inFlightRefreshes = /* @__PURE__ */ new Map();
+async function clearUserSessionOrCookie(event, logger) {
+  try {
+    await clearUserSession(event);
+  } catch (error) {
+    logger.error(`Failed to clear the session, deleting the session cookie only: ${String(error)}`);
+    await (await _useSession(event)).clear();
+    deleteCookie(event, sessionConfig?.name || DEFAULT_SESSION_NAME);
+  }
+}
 export async function refreshUserSession(event, options = {}) {
   const session = await _useSession(event);
   const provider = session.data.provider;
@@ -158,14 +167,14 @@ export async function refreshUserSession(event, options = {}) {
   }
   switch (outcome.kind) {
     case "gone":
-      await clearUserSession(event);
+      await clearUserSessionOrCookie(event, logger);
       return await handleSessionError(
         event,
         `[${provider}] Token refresh failed: No refresh token`,
         options
       );
     case "failed":
-      if (outcome.clearedBy !== event) await clearUserSession(event);
+      if (outcome.clearedBy !== event) await clearUserSessionOrCookie(event, logger);
       return await handleSessionError(event, `[${provider}] Token refresh failed`, options);
     case "adopted":
       logger.info(`[${provider}] Token already refreshed by a concurrent request`);
@@ -226,7 +235,7 @@ async function refreshWithProvider(event, sessionId, provider, persistentSession
       logger.warn(`[${provider}] Using the tokens another request stored after the failed refresh`);
       return { kind: "adopted", persistentSession: latest };
     }
-    await clearUserSession(event);
+    await clearUserSessionOrCookie(event, logger);
     return { kind: "failed", clearedBy: event };
   }
   const { user, tokens, expiresIn, parsedAccessToken } = tokenRefreshResponse;
@@ -243,7 +252,12 @@ async function refreshWithProvider(event, sessionId, provider, persistentSession
     },
     ...dpopEncryptedPrivateKey && { dpopEncryptedPrivateKey, dpopPublicKeyJWK, dpopJkt }
   };
-  await storeRefreshedSession(sessionId, updatedPersistentSession, provider, logger);
+  try {
+    await storeRefreshedSession(sessionId, updatedPersistentSession, provider, logger);
+  } catch {
+    await clearUserSessionOrCookie(event, logger);
+    return { kind: "failed", clearedBy: event };
+  }
   const { accessToken: _accessToken, idToken: _idToken, ...userWithoutToken } = user;
   return { kind: "refreshed", user: userWithoutToken, tokens };
 }
