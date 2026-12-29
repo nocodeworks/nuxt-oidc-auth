@@ -104,8 +104,12 @@ process.env.NUXT_OIDC_TOKEN_KEY = TOKEN_KEY
 const { getUserSession, getUserSessionId, setUserSession } =
   await import('../../../src/runtime/server/utils/session')
 const { decryptToken, encryptToken } = await import('../../../src/runtime/server/utils/security')
-const { coordinateRefresh, RefreshLockTimeoutError } =
-  await import('../../../src/runtime/server/utils/refresh-lock')
+const {
+  coordinateRefresh,
+  REFRESH_LOCK_TTL_MS,
+  REFRESH_REQUEST_TIMEOUT_MS,
+  RefreshLockTimeoutError,
+} = await import('../../../src/runtime/server/utils/refresh-lock')
 
 const now = () => Math.trunc(Date.now() / 1000)
 
@@ -391,6 +395,46 @@ describe('refresh within one process', () => {
 
     expect((await call(cookie)).status).toBe(200)
     expect(sentRefreshTokens()).toEqual(['refresh-0', 'refresh-1'])
+  })
+})
+
+describe('the token request timeout', () => {
+  /** What ofetch throws when the request signal times out. */
+  const timeoutError = () =>
+    Object.assign(new Error(`[POST] "${TOKEN_URL}": <no response>`), {
+      name: 'FetchError',
+      cause: Object.assign(new Error('The operation was aborted due to timeout'), {
+        name: 'TimeoutError',
+      }),
+    })
+
+  it('is shorter than the lock TTL and bounds the request', async () => {
+    expect(REFRESH_REQUEST_TIMEOUT_MS).toBe(8_000)
+    expect(REFRESH_REQUEST_TIMEOUT_MS).toBeLessThan(REFRESH_LOCK_TTL_MS)
+    useRedis()
+    const cookie = await signIn()
+
+    expect((await call(cookie)).status).toBe(200)
+
+    const { signal } = mocks.fetch.mock.calls[0]![1]
+    expect(signal).toBeInstanceOf(AbortSignal)
+    expect(signal.aborted).toBe(false)
+  })
+
+  it('signs out and releases the lock when nothing newer is stored', async () => {
+    const redis = useRedis()
+    const cookie = await signIn()
+    mocks.fetch.mockRejectedValue(timeoutError())
+
+    const res = await call(cookie)
+
+    expect(res.status).toBe(401)
+    // The possibly redeemed refresh token is not kept for a later refresh.
+    expect(mocks.storage.size).toBe(0)
+    expect(redis.values.has(lockKey())).toBe(false)
+    expect(mocks.logger.error).toHaveBeenCalledWith(
+      expect.stringContaining('Token request timed out after 8000 ms'),
+    )
   })
 })
 

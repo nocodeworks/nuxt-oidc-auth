@@ -3,9 +3,19 @@ import type { H3Event } from 'h3';
 import type { OidcProviderConfig } from './provider.js';
 export declare function useOidcLogger(): import("consola").ConsolaInstance;
 export declare const configMerger: import("defu").DefuFn;
-export declare function refreshAccessToken(refreshToken: string, config: OidcProviderConfig, dpopProof?: string): Promise<{
+/** The token endpoint did not answer (headers and body) within the timeout of a refresh. */
+export declare class TokenRequestTimeoutError extends Error {
+}
+export interface RefreshAccessTokenOptions {
+    /**
+     * Abort the token request (including reading the response body) after this many milliseconds.
+     * The request may still have reached the authorization server and rotated the refresh token.
+     */
+    timeoutMs?: number;
+}
+export declare function refreshAccessToken(refreshToken: string, config: OidcProviderConfig, dpopProof?: string, options?: RefreshAccessTokenOptions): Promise<{
     user: Omit<UserSession, "provider">;
-    tokens: Record<"accessToken" | "idToken" | "refreshToken", string>;
+    tokens: Record<"refreshToken" | "accessToken" | "idToken", string>;
     expiresIn: string;
     parsedAccessToken: import("./security.js").JwtPayload | Record<string, never>;
 }>;

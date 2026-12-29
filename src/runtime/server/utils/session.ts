@@ -17,7 +17,11 @@ import * as providerPresets from '../../providers'
 import { buildHtu, generateDPoPProof } from './dpop'
 import { configMerger, refreshAccessToken, useOidcLogger } from './oidc'
 import type { RefreshCoordination } from './refresh-lock'
-import { coordinateRefresh, RefreshLockTimeoutError } from './refresh-lock'
+import {
+  coordinateRefresh,
+  REFRESH_REQUEST_TIMEOUT_MS,
+  RefreshLockTimeoutError,
+} from './refresh-lock'
 import { decryptToken, encryptToken } from './security'
 import { resolveMissingPersistentSessionMode } from './session-options'
 
@@ -367,10 +371,13 @@ async function refreshWithProvider(
         htu: buildHtu(config.tokenUrl as string),
       })
     }
+    // Bounded below the lock TTL, so the holder finishes before another instance can take the
+    // lock over and send the same refresh token.
     tokenRefreshResponse = await refreshAccessToken(
       refreshToken,
       config as OidcProviderConfig,
       dpopProof,
+      { timeoutMs: REFRESH_REQUEST_TIMEOUT_MS },
     )
   } catch (error) {
     logger.error(`[${provider}] Token refresh failed: ${String(error)}`)

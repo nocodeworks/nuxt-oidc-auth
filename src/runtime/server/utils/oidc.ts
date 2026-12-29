@@ -24,10 +24,27 @@ export const configMerger = createDefu((obj, key, value) => {
   }
 })
 
+/** The token endpoint did not answer (headers and body) within the timeout of a refresh. */
+export class TokenRequestTimeoutError extends Error {}
+
+function isTimeoutError(error: unknown) {
+  const { name, cause } = (error ?? {}) as { name?: string; cause?: { name?: string } }
+  return name === 'TimeoutError' || cause?.name === 'TimeoutError'
+}
+
+export interface RefreshAccessTokenOptions {
+  /**
+   * Abort the token request (including reading the response body) after this many milliseconds.
+   * The request may still have reached the authorization server and rotated the refresh token.
+   */
+  timeoutMs?: number
+}
+
 export async function refreshAccessToken(
   refreshToken: string,
   config: OidcProviderConfig,
   dpopProof?: string,
+  options: RefreshAccessTokenOptions = {},
 ) {
   const logger = useOidcLogger()
   const customFetch = await createProviderFetch(config)
@@ -68,8 +85,16 @@ export async function refreshAccessToken(
       method: 'POST',
       headers,
       body: convertTokenRequestToType(requestBody, config.tokenRequestType),
+      // A signal instead of ofetch's `timeout`: ofetch stops its timer once the headers arrive,
+      // while the signal also bounds reading the body.
+      ...(options.timeoutMs && { signal: AbortSignal.timeout(options.timeoutMs) }),
     })
   } catch (error: unknown) {
+    if (isTimeoutError(error)) {
+      throw new TokenRequestTimeoutError(
+        `Token request timed out after ${options.timeoutMs} ms: ${String(error)}`,
+      )
+    }
     const fetchError = error as { data?: { error?: string; error_description?: string } }
     throw new Error(
       fetchError?.data

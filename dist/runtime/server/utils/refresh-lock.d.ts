@@ -17,6 +17,12 @@ import type { PersistentSession } from '../../types.js';
 export declare const REFRESH_LOCK_TTL_MS = 10000;
 /** How long a request waits for a concurrent refresh before giving up. Longer than the lock TTL. */
 export declare const REFRESH_LOCK_WAIT_MS = 12000;
+/**
+ * Upper bound of the refresh request to the token endpoint (headers and body). Shorter than the
+ * lock TTL, so the holder finishes or gives up before another instance can take the lock over and
+ * send the same refresh token.
+ */
+export declare const REFRESH_REQUEST_TIMEOUT_MS = 8000;
 /** Interval between attempts while waiting. */
 export declare const REFRESH_LOCK_POLL_MS = 100;
 /** The subset of the ioredis client (`Redis` or `Cluster`) used for the lock. */

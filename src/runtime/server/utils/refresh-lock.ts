@@ -20,6 +20,12 @@ import { useStorage } from 'nitropack/runtime'
 export const REFRESH_LOCK_TTL_MS = 10_000
 /** How long a request waits for a concurrent refresh before giving up. Longer than the lock TTL. */
 export const REFRESH_LOCK_WAIT_MS = 12_000
+/**
+ * Upper bound of the refresh request to the token endpoint (headers and body). Shorter than the
+ * lock TTL, so the holder finishes or gives up before another instance can take the lock over and
+ * send the same refresh token.
+ */
+export const REFRESH_REQUEST_TIMEOUT_MS = 8_000
 /** Interval between attempts while waiting. */
 export const REFRESH_LOCK_POLL_MS = 100
 

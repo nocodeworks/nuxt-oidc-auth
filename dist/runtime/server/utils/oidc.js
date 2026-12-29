@@ -16,7 +16,13 @@ export const configMerger = createDefu((obj, key, value) => {
     return true;
   }
 });
-export async function refreshAccessToken(refreshToken, config, dpopProof) {
+export class TokenRequestTimeoutError extends Error {
+}
+function isTimeoutError(error) {
+  const { name, cause } = error ?? {};
+  return name === "TimeoutError" || cause?.name === "TimeoutError";
+}
+export async function refreshAccessToken(refreshToken, config, dpopProof, options = {}) {
   const logger = useOidcLogger();
   const customFetch = await createProviderFetch(config);
   const headers = {};
@@ -45,9 +51,17 @@ export async function refreshAccessToken(refreshToken, config, dpopProof) {
     tokenResponse = await customFetch(config.tokenUrl, {
       method: "POST",
       headers,
-      body: convertTokenRequestToType(requestBody, config.tokenRequestType)
+      body: convertTokenRequestToType(requestBody, config.tokenRequestType),
+      // A signal instead of ofetch's `timeout`: ofetch stops its timer once the headers arrive,
+      // while the signal also bounds reading the body.
+      ...options.timeoutMs && { signal: AbortSignal.timeout(options.timeoutMs) }
     });
   } catch (error) {
+    if (isTimeoutError(error)) {
+      throw new TokenRequestTimeoutError(
+        `Token request timed out after ${options.timeoutMs} ms: ${String(error)}`
+      );
+    }
     const fetchError = error;
     throw new Error(
       fetchError?.data ? `${fetchError.data.error}: ${fetchError.data.error_description}` : String(error)

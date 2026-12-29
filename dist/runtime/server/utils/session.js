@@ -6,7 +6,11 @@ import { useStorage } from "nitropack/runtime";
 import * as providerPresets from "../../providers/index.js";
 import { buildHtu, generateDPoPProof } from "./dpop.js";
 import { configMerger, refreshAccessToken, useOidcLogger } from "./oidc.js";
-import { coordinateRefresh, RefreshLockTimeoutError } from "./refresh-lock.js";
+import {
+  coordinateRefresh,
+  REFRESH_REQUEST_TIMEOUT_MS,
+  RefreshLockTimeoutError
+} from "./refresh-lock.js";
 import { decryptToken, encryptToken } from "./security.js";
 import { resolveMissingPersistentSessionMode } from "./session-options.js";
 const DEFAULT_SESSION_NAME = "nuxt-oidc-auth";
@@ -211,7 +215,8 @@ async function refreshWithProvider(event, sessionId, provider, persistentSession
     tokenRefreshResponse = await refreshAccessToken(
       refreshToken,
       config,
-      dpopProof
+      dpopProof,
+      { timeoutMs: REFRESH_REQUEST_TIMEOUT_MS }
     );
   } catch (error) {
     logger.error(`[${provider}] Token refresh failed: ${String(error)}`);
